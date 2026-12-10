@@ -1,5 +1,5 @@
 from django.contrib import messages
-from django.contrib.admin.views.decorators import staff_member_required
+from django.contrib.auth.decorators import login_required, user_passes_test
 from django.core.paginator import Paginator
 from django.db import transaction
 from django.db.models import Q
@@ -14,7 +14,12 @@ from control_plane.tasks import expire_destination_test, queue_destination_test
 from reports.sftp import DeliveryError
 
 
-@staff_member_required(login_url="control_plane:login")
+def is_admin(user):
+    return user.is_staff or user.is_superuser
+
+
+@login_required
+@user_passes_test(is_admin)
 @require_http_methods(["GET"])
 def transfer_destination_list_view(request):
     destinations = TransferDestination.objects.defer(
@@ -39,7 +44,8 @@ def transfer_destination_list_view(request):
     })
 
 
-@staff_member_required(login_url="control_plane:login")
+@login_required
+@user_passes_test(is_admin)
 @require_http_methods(["POST"])
 def transfer_destination_toggle_view(request, pk):
     with transaction.atomic():
@@ -56,7 +62,8 @@ def transfer_destination_toggle_view(request, pk):
     return redirect("control_plane:transfer_destination_list")
 
 
-@staff_member_required(login_url="control_plane:login")
+@login_required
+@user_passes_test(is_admin)
 @require_http_methods(["POST"])
 def transfer_destination_test_view(request, pk):
     try:
@@ -70,7 +77,8 @@ def transfer_destination_test_view(request, pk):
     return redirect("control_plane:transfer_destination_list")
 
 
-@staff_member_required(login_url="control_plane:login")
+@login_required
+@user_passes_test(is_admin)
 @never_cache
 @require_http_methods(["GET"])
 def transfer_destination_test_status_view(request, pk):
@@ -81,7 +89,8 @@ def transfer_destination_test_status_view(request, pk):
     })
 
 
-@staff_member_required(login_url="control_plane:login")
+@login_required
+@user_passes_test(is_admin)
 @sensitive_post_parameters("password", "private_key", "private_key_passphrase")
 @never_cache
 @require_http_methods(["GET", "POST"])
@@ -127,7 +136,8 @@ def transfer_destination_edit_view(request, pk=None):
     })
 
 
-@staff_member_required(login_url="control_plane:login")
+@login_required
+@user_passes_test(is_admin)
 @require_http_methods(["GET", "POST"])
 def transfer_destination_delete_view(request, pk):
     destination = get_object_or_404(TransferDestination, pk=pk)

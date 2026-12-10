@@ -639,30 +639,6 @@ class CdcResourceCleanupViewTests(TestCase):
                 self.assertContains(response, "Source metadata cannot be deleted while a cleanup")
                 self.assertTrue(SourceProfile.objects.filter(pk=self.source.pk).exists())
 
-    def test_admin_cannot_delete_source_or_table_with_unresolved_cleanup(self):
-        CdcResourceCleanup.objects.create(
-            rebuild=self.rebuild, status=CdcResourceCleanup.Status.FAILED,
-            external_operation_uncertain=True,
-        )
-        superuser = get_user_model().objects.create_superuser(
-            username="cleanup-superuser", password="test-password",
-        )
-        self.client.force_login(superuser)
-        cases = [
-            ("admin:control_plane_sourceprofile_delete", [self.source.pk], {"post": "yes"}),
-            ("admin:control_plane_sourcetable_delete", [self.table.pk], {"post": "yes"}),
-            ("admin:control_plane_sourceprofile_changelist", [], {
-                "action": "delete_selected", "_selected_action": str(self.source.pk),
-            }),
-            ("admin:control_plane_sourcetable_changelist", [], {
-                "action": "delete_selected", "_selected_action": str(self.table.pk),
-            }),
-        ]
-        for name, args, data in cases:
-            with self.subTest(name=name):
-                response = self.client.post(reverse(name, args=args), data, follow=True)
-                self.assertContains(response, "Source metadata cannot be deleted while a cleanup")
-                self.assertTrue(SourceTable.objects.filter(pk=self.table.pk).exists())
 
     def test_duplicate_inventory_task_cannot_claim_the_same_cleanup(self):
         cleanup = CdcResourceCleanup.objects.create(

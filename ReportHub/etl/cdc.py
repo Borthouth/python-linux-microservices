@@ -1,3 +1,5 @@
+import base64
+import binascii
 import json
 import hashlib
 import math
@@ -15,8 +17,8 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode
 from urllib.request import Request, urlopen
 
-from bson import ObjectId, json_util
-from bson.errors import InvalidId
+from bson import BSON, ObjectId, json_util
+from bson.errors import InvalidBSON, InvalidId
 from django.conf import settings
 from pymongo import MongoClient
 from pymongo.errors import OperationFailure, PyMongoError
@@ -499,6 +501,7 @@ def build_debezium_connector_config(
             "database.include.list": profile.database_name,
             "collection.include.list": table_list,
             "capture.mode": "change_streams_update_full",
+            "heartbeat.interval.ms": "10000",
         }
     else:
         raise ValueError(f"CDC is not supported for database type {profile.db_type!r}.")
@@ -522,7 +525,7 @@ def build_debezium_connector_config(
     return config
 
 
-def _connect_request(method, path, body=None):
+def _connect_request(method, path, body=None, *, redact_error_detail=False):
     base_url = settings.KAFKA_CONNECT_URL.rstrip("/")
     data = None if body is None else json.dumps(body).encode("utf-8")
     request = Request(
@@ -543,7 +546,7 @@ def _connect_request(method, path, body=None):
         ):
             return None
         response_body = exc.read().decode("utf-8", errors="replace")
-        detail = _connect_error_detail(response_body, body)
+        detail = "" if redact_error_detail else _connect_error_detail(response_body, body)
         message = (
             f"Kafka Connect returned HTTP {exc.code} for {method} {path}."
         )
@@ -991,6 +994,7 @@ def _clickhouse_table_uuid(ch_client, table_name):
 
 
 def _validate_mongodb_topic_partitions(consumer, topics):
+    validated = {}
     for topic in topics:
         partitions = consumer.partitions_for_topic(topic)
         if partitions is None:
@@ -1003,6 +1007,98 @@ def _validate_mongodb_topic_partitions(consumer, topics):
                 f"MongoDB CDC topic {topic} must have exactly one partition "
                 "for offset-based ordering; the Kafka offset was not committed."
             )
+        validated[topic] = partitions
+    return validated
+
+
+def _validate_mongodb_consumer_offsets(consumer, topic_partitions, initial_offsets=None):
+    partitions = {
+        TopicPartition(topic, partition)
+        for topic, numbers in topic_partitions.items()
+        for partition in numbers
+    }
+    if not partitions.issubset(consumer.assignment()):
+        raise RuntimeError(
+            "MongoDB CDC consumer did not receive a partition assignment for every "
+            "required topic; the Kafka offset was not committed."
+        )
+    if initial_offsets is not None and (
+        len(topic_partitions) != 1
+        or not isinstance(initial_offsets, dict)
+        or set(initial_offsets) != {str(partition.partition) for partition in partitions}
+        or any(type(offset) is not int or offset < 0 for offset in initial_offsets.values())
+    ):
+        raise RuntimeError("MongoDB CDC initial offsets are invalid; the Kafka offset was not committed.")
+    beginning = consumer.beginning_offsets(partitions)
+    end = consumer.end_offsets(partitions)
+    if set(beginning) != partitions or set(end) != partitions:
+        raise RuntimeError("MongoDB CDC Kafka offset bounds are incomplete.")
+    for partition in partitions:
+        earliest = beginning[partition]
+        latest = end[partition]
+        committed = consumer.committed(partition)
+        starting_offset = (
+            initial_offsets[str(partition.partition)]
+            if committed is None and initial_offsets is not None else committed
+        )
+        if (
+            type(earliest) is not int or type(latest) is not int
+            or earliest < 0 or latest < earliest
+            or (starting_offset is None and earliest != 0)
+            or (starting_offset is not None and (
+                type(starting_offset) is not int or not earliest <= starting_offset <= latest
+            ))
+        ):
+            raise RuntimeError(
+                f"MongoDB CDC offsets for {partition.topic} are missing or outside "
+                "Kafka retention; the Kafka offset was not committed."
+            )
+
+
+def _mongodb_snapshot_offset_committed(recovery):
+    response = _connect_request(
+        "GET", f"/connectors/{recovery.connector_name}/offsets",
+        redact_error_detail=True,
+    )
+    if not isinstance(response, dict) or not isinstance(response.get("offsets"), list):
+        raise RuntimeError("Kafka Connect returned invalid MongoDB source offsets.")
+    entries = response["offsets"]
+    if not entries:
+        return False
+    if len(entries) != 1 or not isinstance(entries[0], dict):
+        raise RuntimeError("Kafka Connect returned ambiguous MongoDB source offsets.")
+    entry = entries[0]
+    if entry.get("partition") != {"server_id": recovery.topic_prefix}:
+        raise RuntimeError("Kafka Connect returned an unexpected MongoDB source partition.")
+    offset = entry.get("offset")
+    if offset is None or offset == {}:
+        return False
+    if not isinstance(offset, dict):
+        raise RuntimeError("Kafka Connect returned an invalid MongoDB source offset.")
+    snapshot_state = offset.get("initsync")
+    if snapshot_state is True:
+        return False
+    if snapshot_state is not None and snapshot_state is not False:
+        raise RuntimeError("Kafka Connect returned an invalid MongoDB snapshot state.")
+    seconds, order = offset.get("sec"), offset.get("ord")
+    if type(seconds) is not int or type(order) is not int:
+        raise RuntimeError(
+            "Kafka Connect returned an invalid MongoDB source position "
+            f"(seconds type: {type(seconds).__name__}, order type: {type(order).__name__})."
+        )
+    token = offset.get("resume_token")
+    if token is not None:
+        if not isinstance(token, str):
+            raise RuntimeError("Kafka Connect returned an invalid MongoDB resume token.")
+        try:
+            token_document = BSON(base64.b64decode(token, validate=True)).decode()
+        except (binascii.Error, InvalidBSON, ValueError):
+            raise RuntimeError("Kafka Connect returned an invalid MongoDB resume token.") from None
+        token_data = token_document.get("_data")
+        if not isinstance(token_data, (str, bytes)) or not token_data:
+            raise RuntimeError("Kafka Connect returned an invalid MongoDB resume token.")
+        return True
+    return seconds > 0
 
 
 def consume_cdc_table_rebuild_batch(
@@ -1034,14 +1130,15 @@ def consume_cdc_table_rebuild_batch(
         try:
             consumer.subscribe([topic, recovery.notification_topic])
             required_fields = _required_field_names(profile, table)
-            physical_name, field_names = _create_cdc_table(
-                ch_client,
-                profile,
-                table,
-                sorted(required_fields),
-                physical_table_name=recovery.staging_table,
-                staging=True,
-            )
+            if profile.db_type != DbChoice.MONGODB:
+                physical_name, field_names = _create_cdc_table(
+                    ch_client,
+                    profile,
+                    table,
+                    sorted(required_fields),
+                    physical_table_name=recovery.staging_table,
+                    staging=True,
+                )
             field_types = {
                 field.field_name: field.data_type
                 for field in table.fields.all()
@@ -1053,7 +1150,66 @@ def consume_cdc_table_rebuild_batch(
                     "a partition assignment."
                 )
             if profile.db_type == DbChoice.MONGODB:
-                _validate_mongodb_topic_partitions(consumer, [topic])
+                mongodb_topic_partitions = _validate_mongodb_topic_partitions(
+                    consumer, [topic, recovery.notification_topic]
+                )
+                _validate_mongodb_consumer_offsets(consumer, mongodb_topic_partitions)
+                mongodb_partitions = mongodb_topic_partitions[topic]
+                snapshot_start = recovery.snapshot_start_offset
+                snapshot_last_offset = recovery.snapshot_last_offset
+                completion_observed = recovery.snapshot_completed
+                if not isinstance(snapshot_start, dict) or (
+                    snapshot_start and (
+                        set(snapshot_start) != {"partition", "offset"}
+                        or type(snapshot_start["partition"]) is not int
+                        or snapshot_start["partition"] not in (
+                            mongodb_topic_partitions[recovery.notification_topic]
+                        )
+                        or type(snapshot_start["offset"]) is not int
+                        or snapshot_start["offset"] < 0
+                    )
+                ):
+                    raise RuntimeError(
+                        f"MongoDB CDC rebuild {recovery.pk} has an invalid snapshot start checkpoint."
+                    )
+                if not isinstance(recovery.snapshot_end_offsets, dict) or (
+                    recovery.status == recovery.Status.CUTOVER_PENDING and (
+                        not snapshot_start
+                        or not completion_observed
+                        or snapshot_last_offset is None
+                        or set(target_offsets) != {
+                            str(partition) for partition in mongodb_partitions
+                        }
+                        or any(
+                            type(offset) is not int or offset < 0
+                            for offset in target_offsets.values()
+                        )
+                    )
+                ):
+                    raise RuntimeError(
+                        f"MongoDB CDC rebuild {recovery.pk} has an invalid snapshot checkpoint; "
+                        "the Kafka offset was not committed."
+                    )
+                if snapshot_last_offset is not None and (
+                    type(snapshot_last_offset) is not int or snapshot_last_offset < 0
+                ):
+                    raise RuntimeError(
+                        f"MongoDB CDC rebuild {recovery.pk} has an invalid final snapshot offset."
+                    )
+                if recovery.status == recovery.Status.CUTOVER_PENDING and any(
+                    offset <= snapshot_last_offset for offset in target_offsets.values()
+                ):
+                    raise RuntimeError(
+                        f"MongoDB CDC rebuild {recovery.pk} checkpoint precedes the final snapshot event."
+                    )
+                physical_name, field_names = _create_cdc_table(
+                    ch_client,
+                    profile,
+                    table,
+                    sorted(required_fields),
+                    physical_table_name=recovery.staging_table,
+                    staging=True,
+                )
 
             inserts = []
             snapshot_completed = recovery.status == recovery.Status.CUTOVER_PENDING
@@ -1070,6 +1226,24 @@ def consume_cdc_table_rebuild_batch(
                             row = _mongo_record_from_message(
                                 message, table, field_names, field_types,
                             )
+                            source = message.value.get("source") if row is not None else None
+                            if source is not None and not isinstance(source, dict):
+                                raise RuntimeError(
+                                    "MongoDB CDC event has invalid source metadata; "
+                                    "the Kafka offset was not committed."
+                                )
+                            if (
+                                row is not None
+                                and message.value.get("op") == "r"
+                                and source is not None
+                                and source.get("snapshot") == "last"
+                            ):
+                                if snapshot_last_offset is not None and snapshot_last_offset != message.offset:
+                                    raise RuntimeError(
+                                        f"MongoDB CDC rebuild {recovery.pk} saw multiple final snapshot events; "
+                                        "its staging table must be rebuilt from scratch."
+                                    )
+                                snapshot_last_offset = message.offset
                         else:
                             row = _record_from_message(
                                 message,
@@ -1088,6 +1262,30 @@ def consume_cdc_table_rebuild_batch(
                         if details.get("connector_name") != recovery.connector_name:
                             continue
                         if (
+                            profile.db_type == DbChoice.MONGODB
+                            and event.get("aggregate_type") == "Initial Snapshot"
+                            and event.get("type") == "STARTED"
+                        ):
+                            start = {"partition": message.partition, "offset": message.offset}
+                            if snapshot_start and snapshot_start != start:
+                                raise RuntimeError(
+                                    f"MongoDB CDC rebuild {recovery.pk} saw a restarted snapshot; "
+                                    "its staging table must be rebuilt from scratch."
+                                )
+                            if not snapshot_start:
+                                recovery.snapshot_start_offset = snapshot_start = start
+                                recovery.save(update_fields=["snapshot_start_offset", "updated_at"])
+                        if (
+                            profile.db_type == DbChoice.MONGODB
+                            and event.get("aggregate_type") == "Initial Snapshot"
+                            and event.get("type") in {"ABORTED", "SKIPPED"}
+                        ):
+                            raise RuntimeError(
+                                f"Debezium reported a {event['type'].lower()} initial "
+                                f"snapshot for MongoDB CDC rebuild {recovery.pk}; "
+                                "the Kafka offset was not committed."
+                            )
+                        if (
                             event.get("type") == "TABLE_SCAN_COMPLETED"
                             and details.get("status") != "SUCCEEDED"
                         ):
@@ -1099,7 +1297,15 @@ def consume_cdc_table_rebuild_batch(
                             event.get("type") == "COMPLETED"
                             and event.get("aggregate_type") == "Initial Snapshot"
                         ):
-                            snapshot_completed = True
+                            if profile.db_type == DbChoice.MONGODB and not snapshot_start:
+                                raise RuntimeError(
+                                    f"MongoDB CDC rebuild {recovery.pk} has no snapshot start "
+                                    "notification; the Kafka offset was not committed."
+                                )
+                            if profile.db_type == DbChoice.MONGODB:
+                                completion_observed = True
+                            else:
+                                snapshot_completed = True
 
             if inserts:
                 ch_client.insert(
@@ -1115,15 +1321,46 @@ def consume_cdc_table_rebuild_batch(
                     ],
                 )
 
+            if profile.db_type == DbChoice.MONGODB:
+                updated_fields = []
+                if recovery.snapshot_last_offset != snapshot_last_offset:
+                    recovery.snapshot_last_offset = snapshot_last_offset
+                    updated_fields.append("snapshot_last_offset")
+                if recovery.snapshot_completed != completion_observed:
+                    recovery.snapshot_completed = completion_observed
+                    updated_fields.append("snapshot_completed")
+                if updated_fields:
+                    recovery.save(update_fields=[*updated_fields, "updated_at"])
+                snapshot_completed = (
+                    completion_observed and snapshot_last_offset is not None
+                    and (
+                        recovery.status == recovery.Status.CUTOVER_PENDING
+                        or _mongodb_snapshot_offset_committed(recovery)
+                    )
+                )
+
             if (
                 snapshot_completed
                 and recovery.status == recovery.Status.SNAPSHOTTING
             ):
-                partitions = consumer.partitions_for_topic(topic) or set()
-                end_offsets = consumer.end_offsets({
+                partitions = (
+                    mongodb_partitions if profile.db_type == DbChoice.MONGODB
+                    else consumer.partitions_for_topic(topic) or set()
+                )
+                topic_partitions = {
                     TopicPartition(topic, partition)
                     for partition in partitions
-                }) if partitions else {}
+                }
+                end_offsets = consumer.end_offsets(topic_partitions) if partitions else {}
+                if profile.db_type == DbChoice.MONGODB and (
+                    set(end_offsets) != topic_partitions
+                    or any(type(offset) is not int or offset < 0 for offset in end_offsets.values())
+                    or any(offset <= snapshot_last_offset for offset in end_offsets.values())
+                ):
+                    raise RuntimeError(
+                        f"MongoDB CDC rebuild {recovery.pk} could not establish "
+                        "a complete snapshot checkpoint; the Kafka offset was not committed."
+                    )
                 recovery.snapshot_end_offsets = {
                     str(partition.partition): offset
                     for partition, offset in end_offsets.items()
@@ -1135,13 +1372,42 @@ def consume_cdc_table_rebuild_batch(
                     "updated_at",
                 ])
 
+            if not target_offsets and recovery.snapshot_end_offsets:
+                target_offsets = recovery.snapshot_end_offsets
+            notifications_drained = True
+            if (
+                profile.db_type == DbChoice.MONGODB
+                and recovery.status == recovery.Status.CUTOVER_PENDING
+            ):
+                notification_partitions = {
+                    TopicPartition(recovery.notification_topic, partition)
+                    for partition in mongodb_topic_partitions[recovery.notification_topic]
+                }
+                notification_end = consumer.end_offsets(notification_partitions)
+                if (
+                    set(notification_end) != notification_partitions
+                    or any(type(offset) is not int or offset < 0 for offset in notification_end.values())
+                ):
+                    raise RuntimeError(
+                        f"MongoDB CDC rebuild {recovery.pk} could not check notification offsets; "
+                        "the Kafka offset was not committed."
+                    )
+                for partition, end_offset in notification_end.items():
+                    position = consumer.position(partition)
+                    if type(position) is not int or position < 0 or position > end_offset:
+                        raise RuntimeError(
+                            f"MongoDB CDC rebuild {recovery.pk} has an invalid notification position; "
+                            "the Kafka offset was not committed."
+                        )
+                    if position < end_offset:
+                        notifications_drained = False
             if records:
                 consumer.commit()
 
             if recovery.status != recovery.Status.CUTOVER_PENDING:
                 return False
-            if not target_offsets and recovery.snapshot_end_offsets:
-                target_offsets = recovery.snapshot_end_offsets
+            if not notifications_drained:
+                return False
             if not target_offsets:
                 return True
 
@@ -1374,18 +1640,15 @@ def _consume_source_cdc_group(
             table.pk: _required_field_names(profile, table)
             for table in tables
         }
-        physical_tables = {
-            table.pk: _create_cdc_table(
-                ch_client,
-                profile,
-                table,
-                sorted(field_names_by_table[table.pk]),
-            )
-            for table in tables
-        }
-        if profile.db_type == DbChoice.MONGODB:
-            field_names_by_table = {
-                table_id: names for table_id, (_, names) in physical_tables.items()
+        if profile.db_type != DbChoice.MONGODB:
+            physical_tables = {
+                table.pk: _create_cdc_table(
+                    ch_client,
+                    profile,
+                    table,
+                    sorted(field_names_by_table[table.pk]),
+                )
+                for table in tables
             }
         field_types_by_table = {
             table.pk: {
@@ -1400,6 +1663,21 @@ def _consume_source_cdc_group(
                 f"Kafka consumer for {group_id} did not receive "
                 "a partition assignment; CDC progress was not checked."
             )
+        if profile.db_type == DbChoice.MONGODB:
+            mongodb_topic_partitions = _validate_mongodb_topic_partitions(consumer, topic_tables)
+            _validate_mongodb_consumer_offsets(
+                consumer, mongodb_topic_partitions, initial_offsets,
+            )
+        if profile.db_type == DbChoice.MONGODB:
+            physical_tables = {
+        table.pk: _create_cdc_table(
+            ch_client, profile, table, sorted(field_names_by_table[table.pk]),
+        )
+        for table in tables
+            }
+            field_names_by_table = {
+        table_id: names for table_id, (_, names) in physical_tables.items()
+            }
         if initial_offsets is not None:
             seek_to_checkpoint = False
             for partition in consumer.assignment():
@@ -1418,8 +1696,11 @@ def _consume_source_cdc_group(
                         f"Kafka consumer for {group_id} lost its partition "
                         "assignment while initializing offsets."
                     )
-        if profile.db_type == DbChoice.MONGODB:
-            _validate_mongodb_topic_partitions(consumer, topic_tables)
+                if profile.db_type == DbChoice.MONGODB:
+                    mongodb_topic_partitions = _validate_mongodb_topic_partitions(consumer, topic_tables)
+                    _validate_mongodb_consumer_offsets(
+                        consumer, mongodb_topic_partitions, initial_offsets,
+                    )
         for partition_records in records.values():
             messages.extend(partition_records)
         messages.sort(key=lambda message: (message.topic, message.partition, message.offset))

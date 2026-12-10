@@ -426,14 +426,6 @@ class ControlPlaneProfileSourceAccess(TimeStampedAuditedModel):
         return f"{self.profile.name} -> {self.source.name} [{self.role}]"
 
 
-class TrackedUser(User):
-    history = HistoricalRecords()
-
-    class Meta:
-        proxy = True
-        verbose_name = 'Tracked User'
-        verbose_name_plural = 'Tracked Users'
-
 class PipelineAutomationAuditLog(models.Model):
     """Standalone audit log that mimics history records for pipeline automations."""
     name = models.CharField(max_length=200)
@@ -540,6 +532,9 @@ class CdcTableRebuild(models.Model):
         default=Status.SNAPSHOTTING,
     )
     snapshot_end_offsets = models.JSONField(default=dict, blank=True)
+    snapshot_start_offset = models.JSONField(default=dict, blank=True)
+    snapshot_last_offset = models.BigIntegerField(null=True, blank=True)
+    snapshot_completed = models.BooleanField(default=False)
     staging_uuid = models.CharField(max_length=64, blank=True, default="")
     active_uuid_before = models.CharField(max_length=64, blank=True, default="")
     active_table_checked = models.BooleanField(default=False)

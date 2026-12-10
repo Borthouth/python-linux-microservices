@@ -30,9 +30,10 @@ docker/redis_data/
 docker/redis_data/
 docker/minio_data/
 
-# Keep edited Operations list templates despite the root logs/ rule.
+# Keep Operations log templates intended for source control despite the root logs/ rule.
 !operations_plane/templates/operations_plane/logs/
 operations_plane/templates/operations_plane/logs/*
+!operations_plane/templates/operations_plane/logs/log_sources.html
 !operations_plane/templates/operations_plane/logs/search_history.html
 !operations_plane/templates/operations_plane/logs/logs_page.html
 docker/postgres_data/

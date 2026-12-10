@@ -6,7 +6,12 @@ from clickhouse_connect.driver.exceptions import ClickHouseError
 from django.conf import settings
 from django.utils import timezone
 
-from otel.source_policy import CLAMAV_JOURNAL_COMMANDS, CONTAINER_SOURCE_PATTERNS, ETL_LOGGER_NAME
+from otel.source_policy import (
+    CLAMAV_JOURNAL_COMMANDS,
+    CONTAINER_SOURCE_PATTERNS,
+    ETL_LOGGER_NAME,
+    SOURCE_CATEGORIES,
+)
 
 
 logger = logging.getLogger(__name__)
@@ -31,6 +36,12 @@ HISTORICAL_SEARCH_SETTINGS = {
     'max_execution_time': 30,
     'max_rows_to_read': 1_000_000,
     'max_bytes_to_read': 134_217_728,
+    'max_threads': 2,
+}
+DELIVERY_CHECK_SETTINGS = {
+    'max_execution_time': 10,
+    'max_rows_to_read': 250_000,
+    'max_bytes_to_read': 67_108_864,
     'max_threads': 2,
 }
 
@@ -259,6 +270,53 @@ def latest_ingestion_time():
         if client is not None:
             client.close()
     return result.result_rows[0][0]
+
+
+def delivery_summary(range_start, range_end):
+    if range_start >= range_end:
+        raise ValueError('The delivery-check start must be before its end.')
+
+    client = None
+    try:
+        client = _client()
+        result = _query(
+            client,
+            f'''
+                SELECT
+                    {SOURCE_CATEGORY_SQL} AS source_category,
+                    count(),
+                    min(Timestamp),
+                    max(Timestamp)
+                FROM {LOGS_TABLE}
+                WHERE Timestamp >= {{range_start:DateTime64(9, 'UTC')}}
+                  AND Timestamp < {{range_end:DateTime64(9, 'UTC')}}
+                GROUP BY source_category
+                ORDER BY source_category
+                LIMIT {len(SOURCE_CATEGORIES) + 1}
+            ''',
+            {
+                **SOURCE_PARAMETERS,
+                'range_start': range_start,
+                'range_end': range_end,
+            },
+            DELIVERY_CHECK_SETTINGS,
+        )
+    except (ClickHouseError, OSError, TimeoutError) as exc:
+        logger.warning('ClickHouse operational log delivery check failed: %s', type(exc).__name__)
+        raise LogStoreUnavailable from exc
+    finally:
+        if client is not None:
+            client.close()
+
+    return [
+        {
+            'source_category': row[0],
+            'event_count': int(row[1]),
+            'first_event_time': row[2],
+            'last_event_time': row[3],
+        }
+        for row in result.result_rows
+    ]
 
 
 def analysis_log_data(filters):

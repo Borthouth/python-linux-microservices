@@ -1,4 +1,4 @@
-from django.contrib.admin.views.decorators import staff_member_required
+from django.contrib.auth.decorators import login_required, user_passes_test
 from django.core.paginator import Paginator
 from django.db.models import Q
 from django.shortcuts import render, get_object_or_404, redirect
@@ -8,7 +8,12 @@ from reports.email_webhooks import handle_email_webhook
 from django.contrib import messages
 
 
-@staff_member_required
+def is_admin(user):
+    return user.is_staff or user.is_superuser
+
+
+@login_required
+@user_passes_test(is_admin)
 def email_audit_log_view(request):
     """
     Control Plane governance view for monitoring email dispatches,
@@ -61,7 +66,8 @@ def email_webhook_receiver(request):
     return handle_email_webhook(request, extended_events=True)
 
 
-@staff_member_required
+@login_required
+@user_passes_test(is_admin)
 def email_audit_requeue_view(request, log_id):
     log = get_object_or_404(EmailAuditLog, pk=log_id)
     if request.method == 'POST':
@@ -76,7 +82,8 @@ def email_audit_requeue_view(request, log_id):
     return redirect('control_plane:email_audit_logs')
 
 
-@staff_member_required
+@login_required
+@user_passes_test(is_admin)
 def email_audit_delete_view(request, log_id):
     log = get_object_or_404(EmailAuditLog, pk=log_id)
     if request.method == 'POST':

@@ -1,6 +1,7 @@
 import os
 import logging
 import json
+import pickle
 from datetime import date, datetime
 from uuid import UUID, uuid4
 import pymysql
@@ -14,6 +15,10 @@ from django.db.models import Q
 from django.db import transaction
 from django.conf import settings
 from django.core.cache import cache
+from django.core.cache.backends.locmem import LocMemCache
+from django.utils.connection import ConnectionProxy
+from django_redis.cache import RedisCache
+from django_redis.client import DefaultClient
 from celery import shared_task, Task
 from celery.signals import task_revoked
 from django.utils import timezone
@@ -49,6 +54,47 @@ from etl.cdc_external_operations import (
 )
 from reports.models import ReportDefinition
 from reports.query_builder import source_table_clickhouse_name
+
+
+_RELEASE_CDC_LOCK_SCRIPT = """
+if redis.call("GET", KEYS[1]) == ARGV[1] then
+    return redis.call("DEL", KEYS[1])
+end
+return 0
+"""
+
+
+def _cdc_ingestion_lock_backend():
+    backend = cache._connections[cache._alias] if isinstance(cache, ConnectionProxy) else cache
+    if (
+        isinstance(backend, RedisCache) and type(backend.client) is DefaultClient
+    ) or type(backend) is LocMemCache:
+        return backend
+    raise NotImplementedError("CDC locks require django-redis DefaultClient or LocMemCache.")
+
+
+def _acquire_cdc_ingestion_lock(key, token):
+    backend = _cdc_ingestion_lock_backend()
+    if isinstance(backend, RedisCache) and backend._ignore_exceptions:
+        return backend.client.add(key, token, timeout=900)
+    return cache.add(key, token, timeout=900)
+
+
+def _release_cdc_ingestion_lock(key, token):
+    backend = _cdc_ingestion_lock_backend()
+    if isinstance(backend, RedisCache):
+        client = backend.client
+        return bool(client.get_client(write=True).eval(
+            _RELEASE_CDC_LOCK_SCRIPT, 1, client.make_key(key), client.encode(token)
+        ))
+    cache_key = backend.make_and_validate_key(key)
+    with backend._lock:
+        if backend._has_expired(cache_key):
+            backend._delete(cache_key)
+            return False
+        if pickle.loads(backend._cache[cache_key]) == token:
+            return backend._delete(cache_key)
+        return False
 
 
 def create_source_engine(profile, connect_args=None):
@@ -1611,7 +1657,7 @@ def _run_scheduled_cdc_ingestion_locked(
     lock_key = f"reporthub:cdc-ingestion:{source_pk}"
     lock_token = uuid4().hex
     try:
-        lock_acquired = cache.add(lock_key, lock_token, timeout=900)
+        lock_acquired = _acquire_cdc_ingestion_lock(lock_key, lock_token)
     except Exception:
         ch_client.close()
         raise
@@ -1736,8 +1782,12 @@ def _run_scheduled_cdc_ingestion_locked(
         )
     finally:
         ch_client.close()
-        if cache.get(lock_key) == lock_token:
-            cache.delete(lock_key)
+        if not _release_cdc_ingestion_lock(lock_key, lock_token):
+            get_etl_logger().warning(
+                "CDC ingestion lock for source %s was not released: it is "
+                "missing or owned by another worker. Prior work is not fenced.",
+                source_pk,
+            )
 
 
 def map_to_clickhouse_type(source_type, is_nullable=True):
@@ -2193,7 +2243,7 @@ def _rebuild_cdc_table(self, source_table_pk, rebuild_pk=None, *, expected_sourc
 
         lock_key = f"reporthub:cdc-ingestion:{profile.pk}"
         lock_token = uuid4().hex
-        if not cache.add(lock_key, lock_token, timeout=900):
+        if not _acquire_cdc_ingestion_lock(lock_key, lock_token):
             rebuild_cdc_table_task.apply_async(
                 args=[source_table_pk, recovery.pk],
                 countdown=10,
@@ -2260,8 +2310,12 @@ def _rebuild_cdc_table(self, source_table_pk, rebuild_pk=None, *, expected_sourc
                 "updated_at",
             ])
         finally:
-            if cache.get(lock_key) == lock_token:
-                cache.delete(lock_key)
+            if not _release_cdc_ingestion_lock(lock_key, lock_token):
+                get_etl_logger().warning(
+                    "CDC rebuild lock for source %s was not released: it is "
+                    "missing or owned by another worker. Prior work is not fenced.",
+                    profile.pk,
+                )
 
         return (
             f"CDC rebuild {recovery.pk} completed for "

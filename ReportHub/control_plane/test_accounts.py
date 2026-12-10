@@ -19,7 +19,6 @@ from control_plane.access import (
     has_announcement_permission,
 )
 from control_plane.forms.accounts import ControlPlaneSelfProfileForm, ControlPlaneUserForm
-from control_plane.forms.users import UserEditForm, UserRegistrationWithAccessForm
 from control_plane.models import (
     AnnouncementPermission,
     ControlPlaneProfile,
@@ -196,13 +195,7 @@ class ControlPlaneAccountTests(TestCase):
             )
         getpass.assert_not_called()
 
-    def test_legacy_user_edit_redirects_to_account_edit(self):
-        account = self.create_control_plane_account("sync-edit")
-        self.client.force_login(self.admin)
-        response = self.client.get(reverse("control_plane:user_edit", args=[account.auth_user_id]))
-        self.assertRedirects(response, reverse("control_plane:account_edit", args=[account.pk]))
-
-    def test_control_plane_login_rejects_internal_uuid_but_keeps_legacy_login(self):
+    def test_control_plane_login_rejects_internal_uuid_and_unlinked_users(self):
         account = self.create_control_plane_account("new-account")
         response = self.client.post(
             reverse("control_plane:login"),
@@ -215,15 +208,17 @@ class ControlPlaneAccountTests(TestCase):
         self.assertContains(response, "Invalid username or password.")
         self.assertNotIn("_auth_user_id", self.client.session)
 
-        legacy = self.user_model.objects.create_user(
-            username="legacy-user",
-            password="Legacy-user-password-92!",
+        unlinked = self.user_model.objects.create_user(
+            username="unlinked-user",
+            password="Unlinked-user-password-92!",
         )
-        legacy_response = Client().post(
+        unlinked_client = Client()
+        unlinked_response = unlinked_client.post(
             reverse("control_plane:login"),
-            {"username": legacy.username, "password": "Legacy-user-password-92!"},
+            {"username": unlinked.username, "password": "Unlinked-user-password-92!"},
         )
-        self.assertEqual(legacy_response.status_code, 302)
+        self.assertEqual(unlinked_response.status_code, 200)
+        self.assertNotIn("_auth_user_id", unlinked_client.session)
 
     def test_operations_credentials_cannot_sign_in_to_control_plane(self):
         auth_user = self.user_model.objects.create_user(
@@ -247,7 +242,7 @@ class ControlPlaneAccountTests(TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertContains(response, "Invalid username or password.")
 
-    def test_control_plane_username_can_match_a_legacy_auth_username(self):
+    def test_control_plane_username_is_separate_from_auth_uuid(self):
         self.user_model.objects.create_user(
             username="shared-name",
             password="Legacy-password-92!",
@@ -390,9 +385,9 @@ class ControlPlaneAccountTests(TestCase):
         }, follow=True)
         self.assertContains(response, f"Data source access updated for {identity}.")
         response = self.client.post(
-            reverse("control_plane:user_toggle_active", args=[account.auth_user_id]), follow=True,
+            reverse("control_plane:account_toggle_active", args=[account.pk]), follow=True,
         )
-        self.assertContains(response, f"User {identity} has been deactivated.")
+        self.assertContains(response, f"{identity} has been deactivated.")
 
     def test_direct_source_permissions_change_only_the_selected_grant(self):
         account = self.create_control_plane_account("direct-access")
@@ -415,20 +410,7 @@ class ControlPlaneAccountTests(TestCase):
         self.client.post(url, {"action": "remove", "grant_id": first_grant.pk})
         self.assertFalse(UserSourceAccess.objects.filter(pk=first_grant.pk).exists())
         self.assertTrue(UserSourceAccess.objects.filter(pk=existing.pk, role=Role.ADMIN).exists())
-        old_url = reverse("control_plane:user_edit_access", args=[account.auth_user_id])
-        self.assertRedirects(self.client.get(old_url), url)
-        self.client.post(old_url, {"sources": []})
         self.assertTrue(UserSourceAccess.objects.filter(pk=existing.pk, role=Role.ADMIN).exists())
-
-    def test_legacy_user_list_redirects_to_accounts(self):
-        user = self.user_model.objects.create_user(
-            username=str(uuid4()), email="unlinked-identity@example.test",
-        )
-        self.client.force_login(self.admin)
-        response = self.client.get(reverse("control_plane:user_management"))
-        self.assertRedirects(response, reverse("control_plane:account_list"))
-        response = self.client.get(reverse("control_plane:account_list"), {"q": user.email})
-        self.assertNotContains(response, user.username)
 
     def test_account_creation_and_edit_messages_include_name_and_user_id(self):
         self.client.force_login(self.admin)
@@ -500,7 +482,7 @@ class ControlPlaneAccountTests(TestCase):
         account.refresh_from_db()
         self.assertIsNone(account.archived_at)
 
-        self.client.post(reverse("control_plane:user_toggle_active", args=[old_auth_id]))
+        self.client.post(reverse("control_plane:account_toggle_active", args=[account.pk]))
         account.refresh_from_db()
         account.auth_user.refresh_from_db()
         self.assertFalse(account.is_active)
@@ -512,18 +494,12 @@ class ControlPlaneAccountTests(TestCase):
         self.assertTrue(account.profiles.filter(pk=profile.pk).exists())
         accounts = self.client.get(reverse("control_plane:account_list")).context["page_obj"]
         self.assertNotIn(account.pk, [item.pk for item in accounts])
-        self.assertRedirects(
-            self.client.get(reverse("control_plane:user_management")),
-            reverse("control_plane:account_list"),
-        )
         self.assertContains(self.client.get(reverse("control_plane:archived_accounts")), account.username)
         for route, arg in (
             ("control_plane:account_edit", account.pk),
-            ("control_plane:user_edit", old_auth_id),
-            ("control_plane:user_edit_access", old_auth_id),
         ):
             self.assertEqual(self.client.get(reverse(route, args=[arg])).status_code, 404)
-        self.assertEqual(self.client.post(reverse("control_plane:user_toggle_active", args=[old_auth_id])).status_code, 404)
+        self.assertEqual(self.client.post(reverse("control_plane:account_toggle_active", args=[account.pk])).status_code, 404)
 
         response = self.client.post(reverse("control_plane:account_list"), {
             "email": old_email.upper(), "first_name": "New", "last_name": "Owner",
@@ -583,7 +559,6 @@ class ControlPlaneAccountTests(TestCase):
         ]
         for form_class in (
             ControlPlaneUserForm, ControlPlaneSelfProfileForm,
-            UserRegistrationWithAccessForm, UserEditForm,
         ):
             for field, value in cases:
                 with self.subTest(form=form_class.__name__, field=field, value=value):
@@ -641,45 +616,6 @@ class ControlPlaneAccountTests(TestCase):
         self.assertEqual(set(response.context["form"].errors), {"email", "first_name", "last_name"})
         account.refresh_from_db()
         self.assertEqual(account.email, "new@example.test")
-
-    def test_legacy_user_create_edit_and_self_profile_validation(self):
-        self.client.force_login(self.admin)
-        invalid = {
-            "email": "bad-email", "first_name": " ", "last_name": "",
-            "role": Role.VIEWER,
-        }
-        response = self.client.post(reverse("control_plane:account_list"), {
-            **invalid, "username": "legacy-invalid", "password": "Strong-contact-password-92!",
-        })
-        self.assertEqual(response.status_code, 200)
-        self.assertEqual(set(response.context["form"].errors), {"email", "first_name", "last_name"})
-        self.assertFalse(self.user_model.objects.filter(username="legacy-invalid").exists())
-
-        legacy = self.user_model.objects.create_user(
-            username="legacy-edit", email="old@example.test", first_name="Old", last_name="Name",
-        )
-        response = self.client.post(reverse("control_plane:user_edit", args=[legacy.pk]), invalid)
-        self.assertEqual(response.status_code, 200)
-        self.assertEqual(set(response.context["form"].errors), {"email", "first_name", "last_name"})
-        legacy.refresh_from_db()
-        self.assertEqual(legacy.email, "old@example.test")
-
-        self.client.force_login(legacy)
-        response = self.client.post(reverse("control_plane:user_profile"), {
-            **invalid, "update_profile": "1",
-        })
-        self.assertEqual(response.status_code, 200)
-        self.assertEqual(set(response.context["form"].errors), {"email", "first_name", "last_name"})
-        legacy.refresh_from_db()
-        self.assertEqual(legacy.email, "old@example.test")
-        response = self.client.post(reverse("control_plane:user_profile"), {
-            "email": " updated@example.test ", "first_name": " New ", "last_name": " Name ",
-            "role": Role.VIEWER, "update_profile": "1",
-        })
-        self.assertRedirects(response, reverse("control_plane:user_profile"))
-        legacy.refresh_from_db()
-        self.assertEqual((legacy.email, legacy.first_name, legacy.last_name),
-                         ("updated@example.test", "New", "Name"))
 
     def test_account_and_profile_management_pages_render(self):
         self.client.force_login(self.admin)
@@ -1035,7 +971,7 @@ class ControlPlaneAccountTests(TestCase):
             self.client.get(reverse("control_plane:permission_list")).status_code, 302
         )
 
-    def test_dashboard_welcome_uses_app_identity_and_keeps_legacy_fallback(self):
+    def test_dashboard_welcome_uses_app_identity(self):
         account = self.create_control_plane_account("welcome-user")
         request = RequestFactory().get("/control-plane/")
         request.user = account.auth_user

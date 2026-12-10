@@ -76,19 +76,23 @@ def _active_report_generations():
 def dashboard_view(request):
     prefs, _ = UserWidgetPreference.objects.get_or_create(user=request.user)
     total_sources = SourceProfile.objects.count()
-    user_access_count = len(authorized_source_ids(request.user))
+    source_ids = authorized_source_ids(request.user)
+    user_access_count = len(source_ids)
     
     # Pipelines: Scan Redis DB for active running tasks
     r = get_redis_client()
     active_running_sources = _active_pipeline_executions(r)
 
-    recent_jobs = SourceProfile.objects.exclude(last_sync_status=SyncStatus.RUNNING).order_by('-updated_at')[:5]
+    recent_jobs = SourceProfile.objects.exclude(last_sync_status=SyncStatus.RUNNING)
+    if not is_admin(request.user):
+        recent_jobs = recent_jobs.filter(pk__in=source_ids)
+    recent_jobs = recent_jobs.order_by('-updated_at')[:5]
 
     # Active Report Generations
     active_running_reports = _active_report_generations()[:5]
 
     # Dead Letter Queue Tasks & Count
-    dlq_tasks, invalid_dlq_records = load_dlq_entries(r)
+    dlq_tasks = load_dlq_entries()
     dlq_tasks = [
         task for task in dlq_tasks if task["status"] in (
             DeadLetterTask.Status.FAILED, DeadLetterTask.Status.FAILED_AGAIN, DeadLetterTask.Status.UNCERTAIN,
@@ -97,11 +101,8 @@ def dashboard_view(request):
     if not is_admin(request.user):
         dlq_tasks = [
             {**task, "error_message": "Details available to administrators."}
-            if not task["legacy"] else task
             for task in dlq_tasks
         ]
-    if invalid_dlq_records:
-        messages.warning(request, "Some dead-letter records could not be read. Check the application logs.")
 
     context = {
         'stats': {

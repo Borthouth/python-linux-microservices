@@ -1,5 +1,3 @@
-from uuid import uuid4
-
 from django.contrib.auth import authenticate
 from django.contrib.auth.forms import AuthenticationForm, UsernameField
 from django.core.exceptions import ValidationError
@@ -32,12 +30,7 @@ class ControlPlaneAuthenticationForm(AuthenticationForm):
                 [:2]
             )
             account = accounts[0] if len(accounts) == 1 else None
-            auth_username = (
-                account.auth_user.username
-                if account and account.is_active
-                else username if not accounts
-                else str(uuid4())
-            )
+            auth_username = account.auth_user.username if account and account.is_active else ""
             user = authenticate(
                 self.request,
                 username=auth_username,
@@ -52,12 +45,6 @@ class ControlPlaneAuthenticationForm(AuthenticationForm):
                 or user.pk != account.auth_user_id
             ):
                 user = None
-            elif account is None and user and (
-                OperationsUser.objects.filter(auth_user_id=user.pk).exists()
-                or ControlPlaneUser.objects.filter(auth_user_id=user.pk).exists()
-            ):
-                user = None
-
             if user is None:
                 raise self.get_invalid_login_error()
 

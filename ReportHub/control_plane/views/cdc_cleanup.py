@@ -2,7 +2,7 @@ import logging
 from uuid import uuid4
 
 from django.contrib import messages
-from django.contrib.admin.views.decorators import staff_member_required
+from django.contrib.auth.decorators import login_required, user_passes_test
 from django.core.paginator import Paginator
 from django.db import transaction
 from django.db.models import Exists, OuterRef, Q
@@ -11,6 +11,10 @@ from django.urls import reverse
 from django.utils import timezone
 from django.views.decorators.http import require_http_methods, require_POST
 from kombu.exceptions import OperationalError
+
+
+def is_admin(user):
+    return user.is_staff or user.is_superuser
 
 from control_plane.breadcrumbs import get_breadcrumbs_for_request
 from control_plane.models import (
@@ -88,7 +92,8 @@ def _queue_cleanup_task(request, cleanup, task):
     return True
 
 
-@staff_member_required(login_url="control_plane:login")
+@login_required
+@user_passes_test(is_admin)
 @require_http_methods(["GET"])
 def cdc_cleanup_list_view(request):
     query = request.GET.get("q", "").strip()
@@ -133,7 +138,8 @@ def cdc_cleanup_list_view(request):
     })
 
 
-@staff_member_required(login_url="control_plane:login")
+@login_required
+@user_passes_test(is_admin)
 @require_http_methods(["GET"])
 def cdc_cleanup_source_view(request, source_pk):
     source = get_object_or_404(SourceProfile, pk=source_pk)
@@ -154,7 +160,8 @@ def cdc_cleanup_source_view(request, source_pk):
     })
 
 
-@staff_member_required(login_url="control_plane:login")
+@login_required
+@user_passes_test(is_admin)
 @require_http_methods(["GET"])
 def cdc_cleanup_attempt_view(request, cleanup_pk):
     cleanup = get_object_or_404(
@@ -177,7 +184,8 @@ def cdc_cleanup_attempt_view(request, cleanup_pk):
     })
 
 
-@staff_member_required(login_url="control_plane:login")
+@login_required
+@user_passes_test(is_admin)
 @require_POST
 def cdc_cleanup_scan_view(request, rebuild_pk):
     try:
@@ -224,7 +232,8 @@ def cdc_cleanup_scan_view(request, rebuild_pk):
     return _cleanup_redirect(request, rebuild_pk=rebuild_pk)
 
 
-@staff_member_required(login_url="control_plane:login")
+@login_required
+@user_passes_test(is_admin)
 @require_POST
 def cdc_cleanup_confirm_view(request, cleanup_pk):
     if request.POST.get("confirm_cleanup") != "yes":
@@ -279,7 +288,8 @@ def cdc_cleanup_confirm_view(request, cleanup_pk):
     return _cleanup_redirect(request, cleanup_pk=cleanup_pk)
 
 
-@staff_member_required(login_url="control_plane:login")
+@login_required
+@user_passes_test(is_admin)
 @require_POST
 def cdc_cleanup_recover_view(request, cleanup_pk):
     if request.POST.get("acknowledge_uncertain") != "yes":
@@ -339,7 +349,8 @@ def cdc_cleanup_recover_view(request, cleanup_pk):
     return _cleanup_redirect(request, cleanup_pk=cleanup_pk)
 
 
-@staff_member_required(login_url="control_plane:login")
+@login_required
+@user_passes_test(is_admin)
 @require_POST
 def cdc_cleanup_override_view(request, cleanup_pk):
     reason = request.POST.get("reason", "").strip()

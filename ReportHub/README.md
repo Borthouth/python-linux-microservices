@@ -312,9 +312,11 @@ completeness/isolation checks; it is not a replacement approved for deployment.
 The [trial and migration comparison](./OPERATIONS_LOGGING_HANDOFF.md#fluent-bit-raw-reassembly-trial-and-migration-impact-november-18)
 records what a replacement would need to preserve.
 
-MongoDB consumer mapping and a disposable Debezium-to-ClickHouse probe are in
-progress. MongoDB CDC and CDC-to-batch switching remain gated; log visibility
-and AI summaries do not establish that ingestion or cutover is safe. Follow the
+MongoDB consumer mapping and disposable Debezium-to-ClickHouse probes are in
+progress. Two December 10 probe scenarios passed for snapshot/event coverage
+and a single-member source outage. MongoDB CDC and CDC-to-batch switching
+remain gated; these probes do not establish production failover, oplog recovery,
+cross-topic ordering, worker fencing or cutover safety. Follow the
 [CDC handoff](./CDC_TO_BATCH_HANDOFF.md) rather than enabling those gates.
 
 ### Operational log collection
@@ -357,6 +359,13 @@ does not provide content-based deduplication or exactly-once delivery. Operation
 management remains future work. Keep existing audit and task records in
 PostgreSQL as the authoritative history; ClickHouse logs are diagnostic
 evidence, not a complete audit trail.
+
+On the same page, Operations Admins can explicitly run a delivery check for a
+1–168-hour window. It shows per-category event counts and first/last event
+times, along with Collector confirmation status. A normal page load does not
+run the check. Zero events do not prove loss, and counts do not prove complete
+delivery or recovery. The optional CLI equivalent is
+`python manage.py check_operations_log_delivery --hours 24`.
 
 ReportHub's Django, Celery and ETL loggers emit one JSON line per logging
 record using [the shared formatter](./config/logging.py). Embedded newlines and
@@ -1007,9 +1016,11 @@ Kafka, Redis, Connect and ClickHouse containers with no published ports. It uses
 a stored customer-style URI, including the fixture's replica-set name, and a
 test-only Celery task to exercise the consumer. It also checks that the normal
 MongoDB CDC ingestion task remains blocked. The probe covers rebuild-stage
-mapping, partition and schema checks, and connector pause/resume; it does not
-establish production worker, source-outage, or oplog-retention recovery. A
-test-only worker crash is followed by manual resubmission, not automatic retry.
+mapping, partition and schema checks, connector pause/resume, and a separate
+single-member MongoDB outage with writes before and after the pause. It does
+not establish production-worker recovery, replica failover, checkpoint ordering
+or oplog-retention recovery. A test-only worker crash is followed by manual
+resubmission, not automatic retry.
 MongoDB CDC remains disabled.
 
 ### Starting and stopping test databases

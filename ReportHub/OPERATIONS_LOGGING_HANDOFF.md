@@ -1,12 +1,17 @@
 # Operations Logging Handoff
 
-Last updated: 2026-11-23
+Last updated: 2026-12-10
 
 ## Current checkpoint and next steps
 
 This section describes the current behavior. Later sections retain the rollout
 history, including older full-range AI behavior that new saved-event runs
 supersede.
+
+**December 10 stopping checkpoint:** the on-demand delivery-check changes and
+tests are uncommitted. No live Operations service was tested for this change.
+Review the worktree and service state before continuing; keep the OTel
+collector and the parked items below unchanged unless explicitly resumed.
 
 **November 23 read-only delivery checkpoint, approximately 16:10 UTC:**
 
@@ -92,11 +97,15 @@ Next work, not implemented or validated by the UI milestone:
    trials both failed acceptance; neither is approved for the running
    pipeline. Preserve the evaluations below for future continuation, not as
    instructions to start another trial now.
-2. Extend the November 23 read-only check above with representative ongoing
-   delivery and attribution for intended active sources. Preserve current
-   source choices; configuration confirmation and an available store are not
-   proof of continuous ingestion. MinIO/ScanHub startup arrivals are observed,
-   but later delivery and active loss/recovery remain unverified.
+2. Operations Admins can run the read-only delivery check on demand at
+   **Administration > Log sources**. It reports bounded per-category counts
+   and first/last event times for a 1-168-hour event-timestamp window, marks
+   Collector choices unconfirmed when appropriate, and does not infer loss or
+   completeness from an empty category. An ordinary page visit does not query
+   log events. The `check_operations_log_delivery` command remains an optional
+   CLI path for the same aggregate check. Ongoing representative delivery and
+   event-level attribution still need operator observation; MinIO/ScanHub
+   startup arrivals do not establish later delivery or active loss/recovery.
 3. Exercise Collector outages, invalid-config rollback, persistent queue
    recovery, saturation/full disk and explicit loss reporting using disposable
    infrastructure. Benchmark storage/query impact and varied AI samples;
@@ -536,6 +545,15 @@ The user has chosen:
 - `groupbyattrs/source` separates Fluent tags, file paths and journal units
   before service-name resource mutations. The transform restores these keys to
   log attributes, preserving search metadata. Source filtering still runs first.
+- `python manage.py check_operations_log_delivery --hours N` reports each
+  logical category's bounded event count and first/last event time without
+  selecting message bodies. Its time range uses event timestamps, not receipt
+  time. It marks saved Collector choices as confirmed or unconfirmed and treats
+  zero arrivals as an observation, not a loss verdict.
+- Operations Admins can run the same bounded delivery check explicitly from
+  **Administration > Log sources**. The POST-only action reuses the existing
+  Admin permission, displays store errors and unconfirmed Collector state, and
+  does not run on ordinary page loads or alter source configuration.
 
 ## Verification completed
 
@@ -636,7 +654,17 @@ this case is fixed by the Java layouts or by a UI expand button.
 
 The three Java/Collector infrastructure tests and all 26 Operations tests pass.
 
-Next:
+On December 10, `operations_plane.test_delivery_checks` and
+`operations_plane.test_delivery_check_ui` passed. The delivery check uses a
+bounded time predicate, row/byte/time/thread limits and category aggregates
+only; tests verify the query omits message bodies, reports empty categories
+without calling them loss, rejects lookbacks outside one week, runs only after
+an authorized explicit action, leaves ordinary page loads query-free, and
+surfaces store errors and unconfirmed state. No live services or source
+choices were changed.
+
+Historical follow-up ideas (item 1 is parked; use the current next-work list
+at the top of this handoff):
 
 1. Design bounded Docker fragment reassembly before parsing/redaction, keyed
    by container, stream and partial ID; validate ordinals and final markers.

@@ -1,3 +1,4 @@
+import base64
 import json
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone as datetime_timezone
@@ -9,8 +10,9 @@ from uuid import uuid4
 from unittest.mock import MagicMock, call, patch
 from pymongo.errors import ConfigurationError, OperationFailure, ServerSelectionTimeoutError
 
-from bson import ObjectId
+from bson import BSON, ObjectId
 from bson.decimal128 import Decimal128
+from django.core.cache import cache as django_cache
 from django.db import close_old_connections, connection, transaction
 from django.db.models.deletion import ProtectedError
 from django.test import (
@@ -41,6 +43,8 @@ from control_plane.models import (
     SourceTable,
 )
 from etl.tasks import (
+    _acquire_cdc_ingestion_lock,
+    _release_cdc_ingestion_lock,
     _run_scheduled_cdc_ingestion,
     _rebuild_cdc_table,
     create_source_engine,
@@ -61,6 +65,7 @@ from etl.tasks import (
 )
 from etl.cdc import (
     _connect_request,
+    _consume_source_cdc_group,
     _coerce_cdc_row,
     _check_mongodb_snapshot_access,
     _connector_configs_match,
@@ -68,6 +73,7 @@ from etl.cdc import (
     _decode_mongo_cdc_event,
     _event_version,
     _mongo_record_from_message,
+    _mongodb_snapshot_offset_committed,
     _required_field_names,
     _record_from_message,
     _topic_name,
@@ -103,6 +109,14 @@ from etl.cdc_external_operations import (
 )
 from reports.models import ReportDefinition
 from reports.cutover_guard import report_query_guard
+
+
+CDC_TEST_CACHES = {
+    "default": {
+        "BACKEND": "django.core.cache.backends.locmem.LocMemCache",
+        "LOCATION": "etl-cdc-ingestion-tests",
+    }
+}
 
 
 class SourceProfileFormTests(SimpleTestCase):
@@ -795,6 +809,19 @@ class DebeziumConnectorConfigTests(SimpleTestCase):
         self.assertLessEqual(len(detail), 2000)
 
     @patch("etl.cdc.urlopen")
+    def test_source_offset_errors_do_not_expose_response_data(self, urlopen):
+        urlopen.side_effect = HTTPError(
+            "http://connect/connectors/example/offsets", 500, "Internal Error",
+            hdrs=None, fp=BytesIO(b'{"message":"resume-token-secret"}'),
+        )
+        with self.assertRaises(RuntimeError) as raised:
+            _connect_request(
+                "GET", "/connectors/example/offsets", redact_error_detail=True,
+            )
+        self.assertIn("HTTP 500", str(raised.exception))
+        self.assertNotIn("resume-token-secret", str(raised.exception))
+
+    @patch("etl.cdc.urlopen")
     def test_missing_restart_endpoint_is_not_treated_as_success(self, urlopen):
         urlopen.side_effect = HTTPError(
             "http://connect/connectors/example/restart",
@@ -830,6 +857,7 @@ class DebeziumConnectorConfigTests(SimpleTestCase):
 
         self.assertIn("user%40domain:pass%2Fword@", config["mongodb.connection.string"])
         self.assertEqual(config["collection.include.list"], "analytics\\.orders")
+        self.assertEqual(config["heartbeat.interval.ms"], "10000")
 
     def test_mongodb_stored_connection_string_is_used_for_cdc(self):
         profile = self.profile(DbChoice.MONGODB)
@@ -1517,9 +1545,16 @@ class MongoCdcConsumerTests(SimpleTestCase):
             tables=SimpleNamespace(all=lambda: [self.table]),
         )
         self.consumer = MagicMock()
-        self.consumer.assignment.return_value = {("topic", 0)}
         self.consumer.partitions_for_topic.return_value = {0}
+        self.consumer.beginning_offsets.side_effect = lambda partitions: {
+            partition: 0 for partition in partitions
+        }
+        self.consumer.end_offsets.side_effect = lambda partitions: {
+            partition: 100 for partition in partitions
+        }
+        self.consumer.committed.return_value = None
         self.topic = "reporthub-source-12.analytics.events"
+        self.consumer.assignment.return_value = {TopicPartition(self.topic, 0)}
         self.object_id = ObjectId()
 
     def message(self, offset, document_id, operation, document=None):
@@ -1749,6 +1784,48 @@ class MongoCdcConsumerTests(SimpleTestCase):
                 self.consumer.commit.assert_not_called()
                 self.consumer.close.assert_called_once()
 
+    @patch("etl.cdc._create_cdc_table", return_value=("`events`", ["_id", "count", "nested"]))
+    @patch("etl.cdc._required_field_names", return_value=["_id", "count", "nested"])
+    @patch("etl.cdc.KafkaConsumer")
+    def test_ingestion_rejects_retention_gaps_without_writing_or_committing(
+        self, kafka_consumer, required_fields, create_table,
+    ):
+        kafka_consumer.return_value = self.consumer
+        self.consumer.poll.return_value = {TopicPartition(self.topic, 0): [
+            self.message(10, self.object_id, "c", {"_id": self.object_id, "count": 1}),
+        ]}
+        self.consumer.beginning_offsets.side_effect = lambda partitions: {
+            partition: 10 for partition in partitions
+        }
+        for committed, checkpoint in (
+            (None, None), (9, None), (None, {"0": 9}),
+            (None, {}), (None, {"0": "10"}),
+        ):
+            with self.subTest(committed=committed, checkpoint=checkpoint):
+                self.consumer.reset_mock()
+                create_table.reset_mock()
+                self.consumer.committed.return_value = committed
+                client = MagicMock()
+                with self.assertRaises(RuntimeError):
+                    _consume_source_cdc_group(
+                        self.profile, client, [self.table], 10, "group",
+                        initial_offsets=checkpoint,
+                    )
+                client.insert.assert_not_called()
+                create_table.assert_not_called()
+                self.consumer.commit.assert_not_called()
+
+        self.consumer.committed.return_value = None
+        self.consumer.reset_mock()
+        client = MagicMock()
+        self.assertEqual(_consume_source_cdc_group(
+            self.profile, client, [self.table], 10, "group",
+            initial_offsets={"0": 10},
+        ), 1)
+        self.consumer.seek.assert_called_once_with(TopicPartition(self.topic, 0), 10)
+        client.insert.assert_called_once()
+        self.consumer.commit.assert_called_once()
+
     @patch("etl.cdc._create_cdc_table", return_value=("`stage`", ["_id", "count", "nested"]))
     @patch("etl.cdc._required_field_names", return_value=["_id", "count", "nested"])
     @patch("etl.cdc.KafkaConsumer")
@@ -1761,12 +1838,20 @@ class MongoCdcConsumerTests(SimpleTestCase):
             pk=7, topic_prefix="rebuild", connector_name="rebuild",
             notification_topic="rebuild.notifications", consumer_group="rebuild-group",
             staging_table="stage", snapshot_end_offsets={"0": 2},
+            snapshot_start_offset={"partition": 0, "offset": 0},
+            snapshot_last_offset=0, snapshot_completed=True,
             status="CUTOVER_PENDING",
             Status=SimpleNamespace(SNAPSHOTTING="SNAPSHOTTING", CUTOVER_PENDING="CUTOVER_PENDING"),
         )
         self.consumer.position.return_value = 2
+        self.consumer.end_offsets.side_effect = lambda partitions: {
+            item: (2 if item.topic == recovery.notification_topic else 100)
+            for item in partitions
+        }
         partition = TopicPartition(topic, 0)
-        self.consumer.assignment.return_value = {partition}
+        self.consumer.assignment.return_value = {
+            partition, TopicPartition(recovery.notification_topic, 0)
+        }
         message = self.message(0, self.object_id, "r", {
             "_id": self.object_id, "count": 1, "nested": {"n": 2},
         })
@@ -1795,6 +1880,326 @@ class MongoCdcConsumerTests(SimpleTestCase):
             )
         client.insert.assert_not_called()
         self.consumer.commit.assert_not_called()
+
+    @patch("etl.cdc._create_cdc_table", return_value=("`stage`", ["_id", "count", "nested"]))
+    @patch("etl.cdc._required_field_names", return_value=["_id", "count", "nested"])
+    @patch("etl.cdc.KafkaConsumer")
+    def test_rebuild_waits_for_pending_notifications_before_declaring_drain(
+        self, kafka_consumer, required_fields, create_table,
+    ):
+        kafka_consumer.return_value = self.consumer
+        data_partition = TopicPartition("rebuild.analytics.events", 0)
+        notification_partition = TopicPartition("rebuild.notifications", 0)
+        self.consumer.assignment.return_value = {data_partition, notification_partition}
+        self.consumer.position.side_effect = lambda partition: 2
+        self.consumer.end_offsets.side_effect = lambda partitions: {
+            partition: (3 if partition == notification_partition else 2)
+            for partition in partitions
+        }
+        self.consumer.poll.return_value = {}
+        recovery = SimpleNamespace(
+            pk=7, topic_prefix="rebuild", connector_name="rebuild",
+            notification_topic=notification_partition.topic, consumer_group="rebuild-group",
+            staging_table="stage", snapshot_end_offsets={"0": 2},
+            snapshot_start_offset={"partition": 0, "offset": 0},
+            snapshot_last_offset=0, snapshot_completed=True, status="CUTOVER_PENDING",
+            Status=SimpleNamespace(SNAPSHOTTING="SNAPSHOTTING", CUTOVER_PENDING="CUTOVER_PENDING"),
+            save=MagicMock(),
+        )
+        self.assertFalse(consume_cdc_table_rebuild_batch(
+            recovery, self.profile, self.table, MagicMock(), batch_size=10,
+        ))
+
+        self.consumer.poll.return_value = {notification_partition: [SimpleNamespace(
+            topic=notification_partition.topic, partition=0, offset=2,
+            value={
+                "type": "STARTED", "aggregate_type": "Initial Snapshot",
+                "additional_data": {"connector_name": "rebuild"},
+            },
+        )]}
+        with self.assertRaisesRegex(RuntimeError, "restarted snapshot"):
+            consume_cdc_table_rebuild_batch(
+                recovery, self.profile, self.table, MagicMock(), batch_size=10,
+            )
+        self.consumer.commit.assert_not_called()
+
+        self.consumer.poll.return_value = {data_partition: [
+            self.message(0, self.object_id, "r", {"_id": self.object_id, "count": 1}),
+        ]}
+        self.consumer.end_offsets.side_effect = lambda partitions: (
+            {partition: 3 for partition in partitions} if len(partitions) == 2 else {}
+        )
+        with self.assertRaisesRegex(RuntimeError, "could not check notification offsets"):
+            consume_cdc_table_rebuild_batch(
+                recovery, self.profile, self.table, MagicMock(), batch_size=10,
+            )
+        self.consumer.commit.assert_not_called()
+
+    @patch("etl.cdc._mongodb_snapshot_offset_committed", return_value=True)
+    @patch("etl.cdc._create_cdc_table", return_value=("`stage`", ["_id", "count", "nested"]))
+    @patch("etl.cdc._required_field_names", return_value=["_id", "count", "nested"])
+    @patch("etl.cdc.KafkaConsumer")
+    def test_rebuild_rejects_missing_or_invalid_snapshot_checkpoints(
+        self, kafka_consumer, required_fields, create_table, source_checkpoint,
+    ):
+        kafka_consumer.return_value = self.consumer
+        topic = "rebuild.analytics.events"
+        partition = TopicPartition(topic, 0)
+        recovery = SimpleNamespace(
+            pk=7, topic_prefix="rebuild", connector_name="rebuild",
+            notification_topic="rebuild.notifications", consumer_group="rebuild-group",
+            staging_table="stage", snapshot_end_offsets={},
+            snapshot_start_offset={"partition": 0, "offset": 0},
+            snapshot_last_offset=0, snapshot_completed=True,
+            status="CUTOVER_PENDING",
+            Status=SimpleNamespace(SNAPSHOTTING="SNAPSHOTTING", CUTOVER_PENDING="CUTOVER_PENDING"),
+            save=MagicMock(),
+        )
+        self.consumer.assignment.return_value = {
+            partition, TopicPartition(recovery.notification_topic, 0)
+        }
+        self.consumer.partitions_for_topic.side_effect = (
+            lambda name: {0} if name == topic else None
+        )
+        with self.assertRaisesRegex(RuntimeError, "partition metadata is unavailable"):
+            consume_cdc_table_rebuild_batch(
+                recovery, self.profile, self.table, MagicMock(), batch_size=10,
+            )
+        create_table.assert_not_called()
+        self.consumer.commit.assert_not_called()
+        self.consumer.partitions_for_topic.side_effect = None
+        self.consumer.beginning_offsets.side_effect = lambda partitions: {
+            item: (4 if item == partition else 0) for item in partitions
+        }
+        for committed in (None, 3, 101):
+            with self.subTest(committed=committed):
+                self.consumer.committed.return_value = committed
+                self.consumer.reset_mock()
+                with self.assertRaisesRegex(RuntimeError, "outside Kafka retention"):
+                    consume_cdc_table_rebuild_batch(
+                        recovery, self.profile, self.table, MagicMock(), batch_size=10,
+                    )
+                create_table.assert_not_called()
+                self.consumer.commit.assert_not_called()
+        self.consumer.committed.return_value = None
+        self.consumer.beginning_offsets.side_effect = lambda partitions: {
+            item: 0 for item in partitions
+        }
+        for checkpoint in ({}, {"1": 0}, {"0": -1}, {"0": "2"}):
+            with self.subTest(checkpoint=checkpoint):
+                recovery.snapshot_end_offsets = checkpoint
+                self.consumer.reset_mock()
+                client = MagicMock()
+                with self.assertRaisesRegex(RuntimeError, "invalid snapshot checkpoint"):
+                    consume_cdc_table_rebuild_batch(
+                        recovery, self.profile, self.table, client, batch_size=10,
+                    )
+                client.insert.assert_not_called()
+                create_table.assert_not_called()
+                self.consumer.commit.assert_not_called()
+        recovery.snapshot_end_offsets = {"0": 0}
+        with self.assertRaisesRegex(RuntimeError, "precedes the final snapshot event"):
+            consume_cdc_table_rebuild_batch(
+                recovery, self.profile, self.table, MagicMock(), batch_size=10,
+            )
+        create_table.assert_not_called()
+        self.consumer.commit.assert_not_called()
+
+        notification = SimpleNamespace(
+            topic=recovery.notification_topic,
+            value={
+                "type": "COMPLETED", "aggregate_type": "Initial Snapshot",
+                "additional_data": {"connector_name": "rebuild"},
+            },
+        )
+        recovery.status = "SNAPSHOTTING"
+        recovery.snapshot_end_offsets = {}
+        self.consumer.poll.return_value = {partition: [notification]}
+        self.consumer.end_offsets.side_effect = lambda partitions: (
+            {item: 100 for item in partitions} if len(partitions) == 2 else {}
+        )
+        self.consumer.reset_mock()
+        with self.assertRaisesRegex(RuntimeError, "complete snapshot checkpoint"):
+            consume_cdc_table_rebuild_batch(
+                recovery, self.profile, self.table, MagicMock(), batch_size=10,
+            )
+        self.assertEqual(recovery.status, "SNAPSHOTTING")
+        recovery.save.assert_not_called()
+        self.consumer.commit.assert_not_called()
+
+        for event_type in ("ABORTED", "SKIPPED"):
+            with self.subTest(event_type=event_type):
+                notification.value["type"] = event_type
+                self.consumer.reset_mock()
+                with self.assertRaisesRegex(RuntimeError, event_type.lower()):
+                    consume_cdc_table_rebuild_batch(
+                        recovery, self.profile, self.table, MagicMock(), batch_size=10,
+                    )
+                self.assertEqual(recovery.status, "SNAPSHOTTING")
+                recovery.save.assert_not_called()
+                self.consumer.commit.assert_not_called()
+
+    @patch("etl.cdc._create_cdc_table", return_value=("`stage`", ["_id", "count", "nested"]))
+    @patch("etl.cdc._required_field_names", return_value=["_id", "count", "nested"])
+    @patch("etl.cdc.KafkaConsumer")
+    def test_rebuild_rejects_restarted_or_unobserved_snapshots(
+        self, kafka_consumer, required_fields, create_table,
+    ):
+        kafka_consumer.return_value = self.consumer
+        partition = TopicPartition("rebuild.notifications", 0)
+        recovery = SimpleNamespace(
+            pk=7, topic_prefix="rebuild", connector_name="rebuild",
+            notification_topic=partition.topic, consumer_group="rebuild-group",
+            staging_table="stage", snapshot_end_offsets={}, snapshot_start_offset={},
+            snapshot_last_offset=None, snapshot_completed=False,
+            status="SNAPSHOTTING",
+            Status=SimpleNamespace(SNAPSHOTTING="SNAPSHOTTING", CUTOVER_PENDING="CUTOVER_PENDING"),
+            save=MagicMock(),
+        )
+        self.consumer.assignment.return_value = {
+            partition, TopicPartition("rebuild.analytics.events", 0)
+        }
+        notification = SimpleNamespace(
+            topic=partition.topic, partition=0, offset=3,
+            value={
+                "type": "STARTED", "aggregate_type": "Initial Snapshot",
+                "additional_data": {"connector_name": "rebuild"},
+            },
+        )
+        self.consumer.poll.return_value = {partition: [notification]}
+        self.assertFalse(consume_cdc_table_rebuild_batch(
+            recovery, self.profile, self.table, MagicMock(), batch_size=10,
+        ))
+        self.assertEqual(recovery.snapshot_start_offset, {"partition": 0, "offset": 3})
+        recovery.save.assert_called_once()
+
+        recovery.save.reset_mock()
+        self.consumer.reset_mock()
+        self.assertFalse(consume_cdc_table_rebuild_batch(
+            recovery, self.profile, self.table, MagicMock(), batch_size=10,
+        ))
+        recovery.save.assert_not_called()
+        self.consumer.commit.assert_called_once()
+
+        notification.offset = 4
+        self.consumer.reset_mock()
+        with self.assertRaisesRegex(RuntimeError, "restarted snapshot"):
+            consume_cdc_table_rebuild_batch(
+                recovery, self.profile, self.table, MagicMock(), batch_size=10,
+            )
+        self.consumer.commit.assert_not_called()
+
+        recovery.snapshot_start_offset = {}
+        notification.value["type"] = "COMPLETED"
+        with self.assertRaisesRegex(RuntimeError, "no snapshot start notification"):
+            consume_cdc_table_rebuild_batch(
+                recovery, self.profile, self.table, MagicMock(), batch_size=10,
+            )
+        self.consumer.commit.assert_not_called()
+
+    @patch("etl.cdc._mongodb_snapshot_offset_committed", side_effect=[False, True])
+    @patch("etl.cdc._create_cdc_table", return_value=("`stage`", ["_id", "count", "nested"]))
+    @patch("etl.cdc._required_field_names", return_value=["_id", "count", "nested"])
+    @patch("etl.cdc.KafkaConsumer")
+    def test_rebuild_waits_for_final_collection_event_after_completion_notification(
+        self, kafka_consumer, required_fields, create_table, source_checkpoint,
+    ):
+        kafka_consumer.return_value = self.consumer
+        data_partition = TopicPartition("rebuild.analytics.events", 0)
+        notification_partition = TopicPartition("rebuild.notifications", 0)
+        self.consumer.assignment.return_value = {data_partition, notification_partition}
+        self.consumer.end_offsets.side_effect = lambda partitions: {
+            item: (1 if item == data_partition else 2) for item in partitions
+        }
+        self.consumer.position.side_effect = lambda partition: (
+            1 if partition == data_partition else 2
+        )
+        recovery = SimpleNamespace(
+            pk=7, topic_prefix="rebuild", connector_name="rebuild",
+            notification_topic=notification_partition.topic, consumer_group="rebuild-group",
+            staging_table="stage", snapshot_end_offsets={}, snapshot_start_offset={},
+            snapshot_last_offset=None, snapshot_completed=False, status="SNAPSHOTTING",
+            Status=SimpleNamespace(SNAPSHOTTING="SNAPSHOTTING", CUTOVER_PENDING="CUTOVER_PENDING"),
+            save=MagicMock(),
+        )
+        notifications = [
+            SimpleNamespace(
+                topic=notification_partition.topic, partition=0, offset=offset,
+                value={
+                    "type": event_type, "aggregate_type": "Initial Snapshot",
+                    "additional_data": {"connector_name": "rebuild"},
+                },
+            )
+            for offset, event_type in enumerate(("STARTED", "COMPLETED"))
+        ]
+        self.consumer.poll.return_value = {notification_partition: notifications}
+        client = MagicMock()
+        self.assertFalse(consume_cdc_table_rebuild_batch(
+            recovery, self.profile, self.table, client, batch_size=10,
+        ))
+        self.assertTrue(recovery.snapshot_completed)
+        self.assertEqual(recovery.status, "SNAPSHOTTING")
+        self.assertIsNone(recovery.snapshot_last_offset)
+        client.insert.assert_not_called()
+
+        message = self.message(0, self.object_id, "r", {
+            "_id": self.object_id, "count": 1,
+        })
+        message.topic = data_partition.topic
+        message.value["source"] = {"snapshot": "last"}
+        self.consumer.poll.return_value = {data_partition: [message]}
+        self.assertFalse(consume_cdc_table_rebuild_batch(
+            recovery, self.profile, self.table, client, batch_size=10,
+        ))
+        self.assertEqual(recovery.snapshot_last_offset, 0)
+        self.assertEqual(recovery.status, "SNAPSHOTTING")
+        self.consumer.poll.return_value = {}
+        self.assertTrue(consume_cdc_table_rebuild_batch(
+            recovery, self.profile, self.table, client, batch_size=10,
+        ))
+        self.assertEqual(recovery.snapshot_end_offsets, {"0": 1})
+        self.assertEqual(recovery.status, "CUTOVER_PENDING")
+        client.insert.assert_called_once()
+
+    @patch("etl.cdc._connect_request")
+    def test_snapshot_source_checkpoint_requires_committed_non_snapshot_offset(self, request):
+        recovery = SimpleNamespace(connector_name="rebuild", topic_prefix="rebuild")
+        partition = {"server_id": "rebuild"}
+        request.return_value = {"offsets": []}
+        self.assertFalse(_mongodb_snapshot_offset_committed(recovery))
+        request.return_value = {"offsets": [{"partition": partition, "offset": {}}]}
+        self.assertFalse(_mongodb_snapshot_offset_committed(recovery))
+        for invalid_offset in ([], "", False, 0):
+            with self.subTest(offset=invalid_offset):
+                request.return_value = {"offsets": [{
+                    "partition": partition, "offset": invalid_offset,
+                }]}
+                with self.assertRaisesRegex(RuntimeError, "invalid MongoDB source offset"):
+                    _mongodb_snapshot_offset_committed(recovery)
+        request.return_value = {"offsets": [{
+            "partition": partition, "offset": {"initsync": True, "sec": 1, "ord": 0},
+        }]}
+        self.assertFalse(_mongodb_snapshot_offset_committed(recovery))
+        request.return_value = {"offsets": [{
+            "partition": partition, "offset": {"sec": 1, "ord": -1},
+        }]}
+        self.assertTrue(_mongodb_snapshot_offset_committed(recovery))
+        token = base64.b64encode(BSON.encode({"_data": "valid-token"})).decode("ascii")
+        request.return_value = {"offsets": [{
+            "partition": partition,
+            "offset": {"sec": -1, "ord": -1, "resume_token": token},
+        }]}
+        self.assertTrue(_mongodb_snapshot_offset_committed(recovery))
+        for invalid_token in ("", "not-base64", base64.b64encode(BSON.encode({})).decode("ascii")):
+            with self.subTest(token=invalid_token):
+                request.return_value["offsets"][0]["offset"]["resume_token"] = invalid_token
+                with self.assertRaisesRegex(RuntimeError, "invalid MongoDB resume token"):
+                    _mongodb_snapshot_offset_committed(recovery)
+        request.return_value = {"offsets": [{
+            "partition": {"server_id": "other"}, "offset": {"sec": 1, "ord": 0},
+        }]}
+        with self.assertRaisesRegex(RuntimeError, "unexpected MongoDB source partition"):
+            _mongodb_snapshot_offset_committed(recovery)
 
 
 class CdcToBatchCutoverPlanningTests(SimpleTestCase):
@@ -4706,6 +5111,7 @@ class CdcToBatchPreparationRaceTests(TransactionTestCase):
 
 
 @skipUnlessDBFeature("has_select_for_update")
+@override_settings(CACHES=CDC_TEST_CACHES)
 class CdcToBatchConcurrentIngestionTests(TransactionTestCase):
     def test_ingestion_continues_while_staging_a_separate_table(self):
         source = SourceProfile.objects.create(
@@ -4794,9 +5200,7 @@ class CdcToBatchConcurrentIngestionTests(TransactionTestCase):
              patch("etl.cdc._required_field_names", return_value=["id", "value"]), \
              patch("etl.cdc._create_cdc_table", return_value=("`live_events`", ["id", "value"])), \
              patch("etl.tasks.set_task_progress"), \
-             patch("etl.tasks.cache") as cache, \
              ThreadPoolExecutor(max_workers=2) as pool:
-            cache.add.return_value = True
             staging = pool.submit(
                 run_in_thread, lambda: stage_cdc_to_batch_table(checkpoint.pk, batch_size=10)
             )
@@ -4967,6 +5371,7 @@ class CdcToBatchRefreshFenceTests(TransactionTestCase):
 
 
 @skipUnlessDBFeature("has_select_for_update")
+@override_settings(CACHES=CDC_TEST_CACHES)
 class CdcToBatchIngestionFenceTests(TransactionTestCase):
     def setUp(self):
         self.source = SourceProfile.objects.create(
@@ -5023,11 +5428,9 @@ class CdcToBatchIngestionFenceTests(TransactionTestCase):
         with patch("etl.cdc.consume_source_cdc_batch", side_effect=consume) as consumer, \
              patch("etl.cdc.ensure_debezium_connector"), \
              patch("etl.tasks.clickhouse_connect.get_client"), \
-             patch("etl.tasks.cache") as cache, \
              patch("etl.tasks.set_task_progress") as progress, \
              patch("etl.tasks.get_etl_logger"), \
              ThreadPoolExecutor(max_workers=2) as pool:
-            cache.add.return_value = True
             ingestion = pool.submit(self.run_ingestion)
             try:
                 self.assertTrue(consuming.wait(timeout=10))
@@ -5074,14 +5477,15 @@ class CdcToBatchIngestionFenceTests(TransactionTestCase):
         with patch("etl.cdc.consume_source_cdc_batch", side_effect=consume), \
              patch("etl.cdc.ensure_debezium_connector"), \
              patch("etl.tasks.clickhouse_connect.get_client"), \
-             patch("etl.tasks.cache") as cache, \
              patch("etl.tasks.set_task_progress"), \
              patch("etl.tasks.get_etl_logger"), \
              ThreadPoolExecutor(max_workers=2) as pool:
-            cache.add.return_value = True
             first = pool.submit(self.run_ingestion)
             try:
                 self.assertTrue(consuming.wait(timeout=10))
+                self.assertTrue(django_cache.delete(
+                    f"reporthub:cdc-ingestion:{self.source.pk}"
+                ))
                 second = pool.submit(second_ingestion)
                 self.assertTrue(second_waiting.wait(timeout=10))
                 self.assertFalse(second_consuming.wait(timeout=0.5))
@@ -5092,6 +5496,7 @@ class CdcToBatchIngestionFenceTests(TransactionTestCase):
             self.assertEqual(len(calls), 2)
 
 
+@override_settings(CACHES=CDC_TEST_CACHES)
 class CdcTableRebuildTaskTests(TestCase):
     def setUp(self):
         self.source = SourceProfile.objects.create(
@@ -5208,9 +5613,8 @@ class CdcTableRebuildTaskTests(TestCase):
     @patch("etl.cdc._create_cdc_table")
     @patch("etl.cdc._clickhouse_table_uuid", side_effect=["old-uuid", "old-uuid", "stage-uuid"])
     @patch("etl.tasks.clickhouse_connect.get_client")
-    @patch("etl.tasks.cache.add", return_value=True)
     def test_successful_cutover_retains_superseded_connector(
-        self, lock_add, get_client, table_uuid, create_table,
+        self, get_client, table_uuid, create_table,
         required_fields, consume_batch, connect_request,
     ):
         self.table.cdc_connector_name = "old-generation"
@@ -5242,6 +5646,147 @@ class CdcTableRebuildTaskTests(TestCase):
         self.assertEqual(self.table.cdc_connector_name, "new-generation")
         self.assertTrue(client.command.call_args.args[0].startswith("EXCHANGE TABLES"))
         connect_request.assert_not_called()
+
+    @patch("etl.cdc.consume_cdc_table_rebuild_batch", return_value=True)
+    @patch("etl.cdc._required_field_names", return_value=["event_id", "value"])
+    @patch("etl.cdc._create_cdc_table")
+    @patch("etl.tasks.clickhouse_connect.get_client")
+    @patch("etl.tasks.get_etl_logger")
+    def test_rebuild_warns_when_lock_has_a_successor(
+        self, logger, get_client, create_table, required_fields, consume_batch,
+    ):
+        recovery = CdcTableRebuild.objects.create(
+            source_table=self.table,
+            connector_name="new-generation",
+            topic_prefix="new-generation",
+            notification_topic="new-generation.notifications",
+            consumer_group="new-generation-group",
+            staging_table="source_events_new_generation",
+            status=CdcTableRebuild.Status.CUTOVER_PENDING,
+            staging_uuid="stage-uuid",
+            active_uuid_before="old-uuid",
+            active_table_checked=True,
+        )
+        key = f"reporthub:cdc-ingestion:{self.source.pk}"
+        self.addCleanup(django_cache.delete, key)
+        get_client.return_value.query.return_value.result_rows = [["Atomic"]]
+        uuids = iter(["old-uuid", "old-uuid", "stage-uuid"])
+        calls = []
+
+        def table_uuid(*args):
+            calls.append(1)
+            if len(calls) == 2:
+                django_cache.set(key, "successor", timeout=900)
+            return next(uuids)
+
+        with patch("etl.cdc._clickhouse_table_uuid", side_effect=table_uuid):
+            result = rebuild_cdc_table_task.apply(
+                args=[self.table.pk, recovery.pk], throw=True
+            ).get()
+        self.assertIn("completed", result)
+        self.assertEqual(django_cache.get(key), "successor")
+        logger.return_value.warning.assert_called_once()
+        message, source_pk = logger.return_value.warning.call_args.args
+        self.assertIn("not released", message)
+        self.assertIn("not fenced", message)
+        self.assertEqual(source_pk, self.source.pk)
+        get_client.return_value.close.assert_called_once()
+
+    @patch("etl.tasks._release_cdc_ingestion_lock")
+    @patch("etl.tasks._acquire_cdc_ingestion_lock", side_effect=ConnectionError("cache unavailable"))
+    @patch("etl.cdc._clickhouse_table_uuid", return_value="stage-uuid")
+    @patch("etl.tasks.clickhouse_connect.get_client")
+    def test_rebuild_acquisition_failure_closes_client_without_release(
+        self, get_client, table_uuid, acquire, release_lock,
+    ):
+        recovery = CdcTableRebuild.objects.create(
+            source_table=self.table,
+            connector_name="new-generation",
+            topic_prefix="new-generation",
+            notification_topic="new-generation.notifications",
+            consumer_group="new-generation-group",
+            staging_table="source_events_new_generation",
+            status=CdcTableRebuild.Status.CUTOVER_PENDING,
+            staging_uuid="stage-uuid",
+            active_uuid_before="old-uuid",
+            active_table_checked=True,
+        )
+        get_client.return_value.query.return_value.result_rows = [["Atomic"]]
+        with self.assertRaisesMessage(ConnectionError, "cache unavailable"):
+            rebuild_cdc_table_task.apply(
+                args=[self.table.pk, recovery.pk], throw=True
+            )
+        recovery.refresh_from_db()
+        self.assertEqual(recovery.status, CdcTableRebuild.Status.CUTOVER_PENDING)
+        self.assertIn("cache unavailable", recovery.last_error)
+        release_lock.assert_not_called()
+        get_client.return_value.close.assert_called_once()
+
+    @patch.object(rebuild_cdc_table_task, "apply_async")
+    @patch("etl.tasks._release_cdc_ingestion_lock")
+    @patch("etl.cdc._clickhouse_table_uuid", return_value="stage-uuid")
+    @patch("etl.tasks.clickhouse_connect.get_client")
+    def test_rebuild_lock_contention_queues_retry_without_releasing_owner(
+        self, get_client, table_uuid, release_lock, enqueue,
+    ):
+        recovery = CdcTableRebuild.objects.create(
+            source_table=self.table,
+            connector_name="new-generation",
+            topic_prefix="new-generation",
+            notification_topic="new-generation.notifications",
+            consumer_group="new-generation-group",
+            staging_table="source_events_new_generation",
+            status=CdcTableRebuild.Status.CUTOVER_PENDING,
+            staging_uuid="stage-uuid",
+            active_uuid_before="old-uuid",
+            active_table_checked=True,
+        )
+        key = f"reporthub:cdc-ingestion:{self.source.pk}"
+        self.assertTrue(django_cache.add(key, "other-owner", timeout=900))
+        self.addCleanup(django_cache.delete, key)
+        get_client.return_value.query.return_value.result_rows = [["Atomic"]]
+
+        result = rebuild_cdc_table_task.apply(
+            args=[self.table.pk, recovery.pk], throw=True
+        ).get()
+        self.assertIn("waiting for source ingestion", result)
+        enqueue.assert_called_once_with(
+            args=[self.table.pk, recovery.pk], countdown=10, queue="queue_cdc"
+        )
+        release_lock.assert_not_called()
+        self.assertEqual(django_cache.get(key), "other-owner")
+        get_client.return_value.close.assert_called_once()
+
+    @patch("etl.tasks._release_cdc_ingestion_lock", side_effect=ConnectionError("release failed"))
+    @patch("etl.cdc._clickhouse_table_uuid", return_value="stage-uuid")
+    @patch("etl.tasks.clickhouse_connect.get_client")
+    def test_rebuild_release_failure_is_surfaced(
+        self, get_client, table_uuid, release_lock,
+    ):
+        recovery = CdcTableRebuild.objects.create(
+            source_table=self.table,
+            connector_name="new-generation",
+            topic_prefix="new-generation",
+            notification_topic="new-generation.notifications",
+            consumer_group="new-generation-group",
+            staging_table="source_events_new_generation",
+            status=CdcTableRebuild.Status.CUTOVER_PENDING,
+            staging_uuid="stage-uuid",
+            active_uuid_before="old-uuid",
+            active_table_checked=True,
+        )
+        key = f"reporthub:cdc-ingestion:{self.source.pk}"
+        self.addCleanup(django_cache.delete, key)
+        get_client.return_value.query.return_value.result_rows = [["Atomic"]]
+
+        with self.assertRaisesMessage(ConnectionError, "release failed"):
+            rebuild_cdc_table_task.apply(
+                args=[self.table.pk, recovery.pk], throw=True
+            )
+        recovery.refresh_from_db()
+        self.assertEqual(recovery.status, CdcTableRebuild.Status.SUCCEEDED)
+        release_lock.assert_called_once()
+        get_client.return_value.close.assert_called_once()
 
     @patch("etl.cdc.consume_cdc_table_rebuild_batch", return_value=False)
     @patch("etl.cdc._ensure_connector_config")
@@ -5296,13 +5841,11 @@ class CdcTableRebuildTaskTests(TestCase):
 
     @patch("etl.tasks.set_task_progress")
     @patch("etl.tasks.clickhouse_connect.get_client")
-    @patch("etl.tasks.cache.add", return_value=True)
-    @patch("etl.tasks.cache.get", return_value=None)
     @patch("etl.cdc._clickhouse_table_uuid", return_value="stage-uuid")
     @patch("etl.cdc.ensure_debezium_connector")
     @patch("etl.cdc.consume_source_cdc_batch")
     def test_ingestion_rejects_interrupted_cutover(
-        self, consume, ensure, table_uuid, cache_get, cache_add, get_client,
+        self, consume, ensure, table_uuid, get_client,
         set_progress,
     ):
         recovery = CdcTableRebuild.objects.create(
@@ -5329,13 +5872,11 @@ class CdcTableRebuildTaskTests(TestCase):
 
     @patch("etl.tasks.set_task_progress")
     @patch("etl.tasks.clickhouse_connect.get_client")
-    @patch("etl.tasks.cache.add", return_value=True)
-    @patch("etl.tasks.cache.get", return_value=None)
     @patch("etl.cdc._clickhouse_table_uuid", return_value="old-uuid")
     @patch("etl.cdc.ensure_debezium_connector")
     @patch("etl.cdc.consume_source_cdc_batch", return_value=0)
     def test_ingestion_continues_before_pending_cutover(
-        self, consume, ensure, table_uuid, cache_get, cache_add, get_client,
+        self, consume, ensure, table_uuid, get_client,
         set_progress,
     ):
         CdcTableRebuild.objects.create(
@@ -5359,21 +5900,25 @@ class CdcTableRebuildTaskTests(TestCase):
 
     @patch("etl.tasks.set_task_progress")
     @patch("etl.tasks.clickhouse_connect.get_client")
-    @patch("etl.tasks.cache.get", return_value=None)
     @patch("etl.cdc.ensure_debezium_connector")
     @patch("etl.cdc.consume_source_cdc_batch")
     def test_ingestion_rechecks_source_mode_after_acquiring_lock(
-        self, consume, ensure, cache_get, get_client, set_progress,
+        self, consume, ensure, get_client, set_progress,
     ):
-        def acquire_lock(*args, **kwargs):
+        key = f"reporthub:cdc-ingestion:{self.source.pk}"
+        self.addCleanup(django_cache.delete, key)
+
+        def acquire_lock(key, token):
+            acquired = _acquire_cdc_ingestion_lock(key, token)
+            django_cache.set(key, "successor", timeout=900)
             SourceProfile.objects.filter(pk=self.source.pk).update(
                 ingestion_mode=IngestionMode.BATCH,
             )
-            return True
+            return acquired
 
-        with patch("etl.tasks.cache.add", side_effect=acquire_lock), patch(
+        with patch("etl.tasks._acquire_cdc_ingestion_lock", side_effect=acquire_lock), patch(
             "etl.tasks.get_etl_logger"
-        ):
+        ) as logger:
             result = ingest_source_to_clickhouse_task.apply(
                 args=[self.source.pk], throw=False,
             )
@@ -5383,15 +5928,16 @@ class CdcTableRebuildTaskTests(TestCase):
         ensure.assert_not_called()
         consume.assert_not_called()
         get_client.return_value.close.assert_called_once()
+        self.assertEqual(django_cache.get(key), "successor")
+        logger.return_value.warning.assert_called_once()
 
     @patch("etl.cdc.consume_cdc_table_rebuild_batch", return_value=True)
     @patch("etl.cdc._required_field_names", return_value=["event_id", "value"])
     @patch("etl.cdc._create_cdc_table")
     @patch("etl.cdc._clickhouse_table_uuid", return_value="old-uuid")
     @patch("etl.tasks.clickhouse_connect.get_client")
-    @patch("etl.tasks.cache.get", return_value=None)
     def test_rebuild_rechecks_source_mode_before_cutover(
-        self, cache_get, get_client, table_uuid, create_table, required, consume,
+        self, get_client, table_uuid, create_table, required, consume,
     ):
         recovery = CdcTableRebuild.objects.create(
             source_table=self.table,
@@ -5409,13 +5955,14 @@ class CdcTableRebuildTaskTests(TestCase):
         client.query.return_value.result_rows = [["Atomic"]]
         get_client.return_value = client
 
-        def acquire_lock(*args, **kwargs):
+        def acquire_lock(key, token):
+            acquired = _acquire_cdc_ingestion_lock(key, token)
             SourceProfile.objects.filter(pk=self.source.pk).update(
                 ingestion_mode=IngestionMode.BATCH,
             )
-            return True
+            return acquired
 
-        with patch("etl.tasks.cache.add", side_effect=acquire_lock):
+        with patch("etl.tasks._acquire_cdc_ingestion_lock", side_effect=acquire_lock):
             with self.assertRaisesMessage(RuntimeError, "mode or active state changed"):
                 rebuild_cdc_table_task.apply(
                     args=[self.table.pk, recovery.pk], throw=True,
@@ -5427,9 +5974,7 @@ class CdcTableRebuildTaskTests(TestCase):
         client.command.assert_not_called()
         client.close.assert_called_once()
 
-    @patch("etl.tasks.cache.delete")
-    @patch("etl.tasks.cache.get", return_value="lock-token")
-    @patch("etl.tasks.cache.add", return_value=True)
+    @patch("etl.tasks._release_cdc_ingestion_lock", wraps=_release_cdc_ingestion_lock)
     @patch("etl.tasks.uuid4", return_value=SimpleNamespace(hex="lock-token"))
     @patch("etl.tasks.clickhouse_connect.get_client")
     @patch("etl.cdc._connect_request")
@@ -5445,7 +5990,7 @@ class CdcTableRebuildTaskTests(TestCase):
     @patch("etl.cdc.consume_cdc_table_rebuild_batch", return_value=True)
     def test_retry_after_routing_saved_but_status_save_fails(
         self, consume, required, create_table, table_uuid, connect_request,
-        get_client, make_uuid, lock_add, lock_get, lock_delete,
+        get_client, make_uuid, release_lock,
     ):
         recovery = CdcTableRebuild.objects.create(
             source_table=self.table,
@@ -5497,10 +6042,13 @@ class CdcTableRebuildTaskTests(TestCase):
         connect_request.assert_not_called()
         clickhouse_client.command.assert_called_once()
         consume.assert_called_once()
+        self.assertEqual(release_lock.call_args_list, [
+            call(f"reporthub:cdc-ingestion:{self.source.pk}", "lock-token"),
+            call(f"reporthub:cdc-ingestion:{self.source.pk}", "lock-token"),
+        ])
+        self.assertIsNone(django_cache.get(f"reporthub:cdc-ingestion:{self.source.pk}"))
 
-    @patch("etl.tasks.cache.delete")
-    @patch("etl.tasks.cache.get", return_value="lock-token")
-    @patch("etl.tasks.cache.add", return_value=True)
+    @patch("etl.tasks._release_cdc_ingestion_lock", wraps=_release_cdc_ingestion_lock)
     @patch("etl.tasks.uuid4", return_value=SimpleNamespace(hex="lock-token"))
     @patch("etl.tasks.clickhouse_connect.get_client")
     @patch("etl.cdc._connect_request")
@@ -5511,9 +6059,7 @@ class CdcTableRebuildTaskTests(TestCase):
         connect_request,
         get_client,
         make_uuid,
-        lock_add,
-        lock_get,
-        lock_delete,
+        release_lock,
     ):
         recovery = CdcTableRebuild.objects.create(
             source_table=self.table,
@@ -5552,6 +6098,10 @@ class CdcTableRebuildTaskTests(TestCase):
         )
         clickhouse_client.command.assert_not_called()
         clickhouse_client.close.assert_called_once()
+        release_lock.assert_called_once_with(
+            f"reporthub:cdc-ingestion:{self.source.pk}", "lock-token"
+        )
+        self.assertIsNone(django_cache.get(f"reporthub:cdc-ingestion:{self.source.pk}"))
 
 
 class BackfillDispatchTests(TestCase):
@@ -5820,6 +6370,7 @@ class IngestionQueueRoutingTests(TestCase):
             )
 
 
+@override_settings(CACHES=CDC_TEST_CACHES)
 class BoundedIngestionTests(TestCase):
     @patch("etl.tasks.set_task_progress")
     @patch("etl.tasks.create_source_engine")
@@ -6186,10 +6737,10 @@ class BoundedIngestionTests(TestCase):
 
     @patch("etl.tasks.set_task_progress")
     @patch("etl.tasks.clickhouse_connect.get_client")
-    @patch("etl.tasks.cache.add", return_value=False)
+    @patch("etl.tasks._release_cdc_ingestion_lock", wraps=_release_cdc_ingestion_lock)
     @patch("etl.tasks.ingest_source_to_clickhouse_task.apply_async")
     def test_scheduled_cdc_batches_retry_when_source_lock_is_held(
-        self, apply_async, cache_add, get_client, set_progress
+        self, apply_async, release_lock, get_client, set_progress
     ):
         source = SourceProfile.objects.create(
             name="Locked CDC source",
@@ -6200,6 +6751,9 @@ class BoundedIngestionTests(TestCase):
             database_name="test_db",
             username="test_user",
         )
+        key = f"reporthub:cdc-ingestion:{source.pk}"
+        self.assertTrue(django_cache.add(key, "other-owner", timeout=900))
+        self.addCleanup(django_cache.delete, key)
         clickhouse_client = MagicMock()
         get_client.return_value = clickhouse_client
 
@@ -6217,15 +6771,17 @@ class BoundedIngestionTests(TestCase):
         self.assertEqual(apply_async.call_args.kwargs["kwargs"]["task_queue"], "queue_cdc")
         self.assertEqual(apply_async.call_args.kwargs["kwargs"]["origin_mode"], IngestionMode.CDC)
         clickhouse_client.close.assert_called_once()
+        release_lock.assert_not_called()
+        self.assertEqual(django_cache.get(key), "other-owner")
 
     @patch("etl.tasks.set_task_progress")
     @patch("etl.tasks.clickhouse_connect.get_client")
     @patch("etl.tasks.ingest_source_to_clickhouse_task.apply_async")
-    @patch("etl.tasks.cache")
+    @patch("etl.tasks._release_cdc_ingestion_lock", wraps=_release_cdc_ingestion_lock)
     @patch("etl.cdc.ensure_debezium_connector")
     @patch("etl.cdc.consume_source_cdc_batch", return_value=0)
     def test_cdc_cutover_guard_rechecks_after_acquiring_lock(
-        self, consume, ensure_connector, cache, enqueue, get_client, set_progress
+        self, consume, ensure_connector, release_lock, enqueue, get_client, set_progress
     ):
         source = SourceProfile.objects.create(
             name="Cutover fence source",
@@ -6239,15 +6795,16 @@ class BoundedIngestionTests(TestCase):
             last_sync_error="previous error",
         )
 
-        def acquire_lock(key, token, timeout):
+        def acquire_lock(key, token):
+            acquired = _acquire_cdc_ingestion_lock(key, token)
             CdcToBatchTransition.objects.create(
                 source=source, status=CdcToBatchTransition.Status.CUTOVER_PENDING
             )
-            cache.get.return_value = token
-            return True
+            return acquired
 
-        cache.add.side_effect = acquire_lock
-        with patch("etl.tasks.get_etl_logger"):
+        with patch("etl.tasks.get_etl_logger"), patch(
+            "etl.tasks._acquire_cdc_ingestion_lock", side_effect=acquire_lock
+        ):
             result = ingest_source_to_clickhouse_task.apply(
                 args=[source.pk], kwargs={"cdc_continue": True}, throw=True
             ).get()
@@ -6261,7 +6818,11 @@ class BoundedIngestionTests(TestCase):
         consume.assert_not_called()
         enqueue.assert_not_called()
         get_client.return_value.close.assert_called_once()
-        cache.delete.assert_called_once_with(f"reporthub:cdc-ingestion:{source.pk}")
+        release_lock.assert_called_once()
+        key, token = release_lock.call_args.args
+        self.assertEqual(key, f"reporthub:cdc-ingestion:{source.pk}")
+        self.assertTrue(token)
+        self.assertIsNone(django_cache.get(key))
         source.refresh_from_db()
         self.assertEqual(source.last_sync_status, "SUCCESS")
         self.assertEqual(source.last_sync_error, "previous error")
@@ -6269,11 +6830,10 @@ class BoundedIngestionTests(TestCase):
 
     @patch("etl.tasks.set_task_progress")
     @patch("etl.tasks.clickhouse_connect.get_client")
-    @patch("etl.tasks.cache")
     @patch("etl.cdc.ensure_debezium_connector")
     @patch("etl.cdc.consume_source_cdc_batch", return_value=0)
     def test_cdc_ingestion_remains_enabled_during_transition_staging(
-        self, consume, ensure_connector, cache, get_client, set_progress
+        self, consume, ensure_connector, get_client, set_progress
     ):
         source = SourceProfile.objects.create(
             name="Staging fence source",
@@ -6285,8 +6845,7 @@ class BoundedIngestionTests(TestCase):
             username="test_user",
         )
         CdcToBatchTransition.objects.create(source=source)
-        cache.add.return_value = True
-        with patch("etl.tasks.get_etl_logger"):
+        with patch("etl.tasks.get_etl_logger") as logger:
             result = ingest_source_to_clickhouse_task.apply(
                 args=[source.pk], kwargs={"cdc_continue": True}, throw=True
             ).get()
@@ -6294,6 +6853,77 @@ class BoundedIngestionTests(TestCase):
         ensure_connector.assert_called_once()
         consume.assert_called_once()
         get_client.return_value.close.assert_called_once()
+        logger.return_value.warning.assert_not_called()
+
+    @patch("etl.tasks.set_task_progress")
+    @patch("etl.tasks.clickhouse_connect.get_client")
+    @patch("etl.cdc.ensure_debezium_connector")
+    @patch("etl.cdc.consume_source_cdc_batch")
+    @patch("etl.tasks.get_etl_logger")
+    def test_ingestion_warns_when_lock_is_missing_or_has_a_successor(
+        self, logger, consume, ensure_connector, get_client, set_progress,
+    ):
+        for successor in ("successor", None):
+            with self.subTest(successor=successor):
+                source = SourceProfile.objects.create(
+                    name=f"Expired lock source {successor}",
+                    ingestion_mode=IngestionMode.CDC,
+                    db_type=DbChoice.POSTGRESQL,
+                    host="localhost",
+                    port=5432,
+                    database_name="test_db",
+                    username="test_user",
+                )
+                key = f"reporthub:cdc-ingestion:{source.pk}"
+                self.addCleanup(django_cache.delete, key)
+                logger.reset_mock()
+                get_client.reset_mock()
+
+                def replace_lock(*args, **kwargs):
+                    if successor is None:
+                        django_cache.delete(key)
+                    else:
+                        django_cache.set(key, successor, timeout=900)
+                    return 0
+
+                consume.side_effect = replace_lock
+                result = ingest_source_to_clickhouse_task.apply(
+                    args=[source.pk], kwargs={"cdc_continue": True}, throw=True
+                ).get()
+                self.assertIn("Processed 0 CDC event(s)", result)
+                self.assertEqual(django_cache.get(key), successor)
+                logger.return_value.warning.assert_called_once()
+                message, source_pk = logger.return_value.warning.call_args.args
+                self.assertIn("not released", message)
+                self.assertIn("not fenced", message)
+                self.assertEqual(source_pk, source.pk)
+                get_client.return_value.close.assert_called_once()
+
+    @patch("etl.tasks.set_task_progress")
+    @patch("etl.tasks.clickhouse_connect.get_client")
+    @patch("etl.tasks.get_etl_logger")
+    @patch("etl.tasks._release_cdc_ingestion_lock")
+    @patch("etl.tasks._acquire_cdc_ingestion_lock", side_effect=ConnectionError("cache unavailable"))
+    def test_ingestion_acquisition_failure_closes_client_without_release(
+        self, acquire, release_lock, logger, get_client, set_progress,
+    ):
+        source = SourceProfile.objects.create(
+            name="Unavailable lock source",
+            ingestion_mode=IngestionMode.CDC,
+            db_type=DbChoice.POSTGRESQL,
+            host="localhost",
+            port=5432,
+            database_name="test_db",
+            username="test_user",
+        )
+        with self.assertRaisesMessage(ConnectionError, "cache unavailable"):
+            ingest_source_to_clickhouse_task.apply(
+                args=[source.pk], kwargs={"cdc_continue": True}, throw=True
+            ).get()
+        release_lock.assert_not_called()
+        logger.return_value.exception.assert_called_once()
+        get_client.return_value.close.assert_called_once()
+        self.assertTrue(CdcExecutionFailure.objects.filter(source=source).exists())
 
     @patch("etl.tasks.set_task_progress")
     @patch("etl.tasks.create_source_engine")

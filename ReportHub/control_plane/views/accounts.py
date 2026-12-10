@@ -132,6 +132,44 @@ def account_edit_view(request, account_id):
 
 @login_required
 @user_passes_test(_is_admin)
+@require_POST
+@transaction.atomic
+def account_toggle_active_view(request, account_id):
+    account = get_object_or_404(
+        ControlPlaneUser.objects.select_for_update().select_related("auth_user"),
+        pk=account_id,
+        archived_at__isnull=True,
+    )
+    if account.auth_user_id == request.user.pk:
+        messages.error(request, "You cannot deactivate your own account.")
+        return redirect("control_plane:account_list")
+
+    deactivate = account.auth_user.is_active
+    if deactivate and account.auth_user.is_staff:
+        another_active_admin_exists = (
+            get_user_model().objects.filter(is_active=True)
+            .filter(Q(is_staff=True) | Q(is_superuser=True))
+            .exclude(pk=account.auth_user_id)
+            .exists()
+        )
+        if not another_active_admin_exists:
+            messages.error(request, "You cannot deactivate the last active system administrator.")
+            return redirect("control_plane:account_list")
+
+    account.auth_user.is_active = not account.auth_user.is_active
+    account.auth_user.save(update_fields=["is_active"])
+    account.is_active = account.auth_user.is_active
+    account.updated_by = request.user
+    account._history_user = request.user
+    account.save(update_fields=["is_active", "updated_by", "updated_at"])
+
+    status_text = "deactivated" if deactivate else "reactivated"
+    messages.success(request, f"{user_identity(account.auth_user)['label']} has been {status_text}.")
+    return redirect("control_plane:account_list")
+
+
+@login_required
+@user_passes_test(_is_admin)
 @transaction.atomic
 def account_source_access_view(request, account_id):
     account = get_object_or_404(
@@ -255,9 +293,7 @@ def account_restore_view(request, account_id):
 def account_profile_view(request):
     account = ControlPlaneUser.objects.select_for_update().filter(auth_user=request.user).first()
     if account is None:
-        from control_plane.views.users import user_profile_view
-
-        return user_profile_view(request)
+        raise Http404
     if account.archived_at or not account.is_active:
         raise Http404
 

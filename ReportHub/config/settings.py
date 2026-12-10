@@ -40,7 +40,6 @@ OPERATIONS_HOST = env('OPERATIONS_HOST', default='').strip().lower()
 # Application definition
 
 INSTALLED_APPS = [
-    'django.contrib.admin',
     'django.contrib.auth',
     'django.contrib.contenttypes',
     'django.contrib.sessions',
@@ -67,7 +66,6 @@ MIDDLEWARE = [
     'django.middleware.clickjacking.XFrameOptionsMiddleware', # Prevents Clickjacking (UI redressing)
     'csp.middleware.CSPMiddleware', # Enables Content Security Policy headers
     'simple_history.middleware.HistoryRequestMiddleware',
-    'control_plane.middleware.PasswordRotationMiddleware',  # Custom middleware for password rotation
 ]
 
 ROOT_URLCONF = 'config.urls'

@@ -4,7 +4,7 @@ Track the development phases, architectural milestones, and codebase optimizatio
 
 ## Suggested next priorities
 
-1. Resume MongoDB CDC parity: extend validation of the in-progress consumer mapping beyond the disposable Debezium/Kafka/ClickHouse probe, preserve BSON identity and offset/write safety, and expose read-only readiness guidance. MongoDB CDC stays disabled. Use [the continuation handoff](./CDC_TO_BATCH_HANDOFF.md) as the detailed CDC tracker.
+1. Resume MongoDB CDC parity: resolve snapshot/restart correlation, empty-collection completion and worker/external-write fencing; then validate recovery and historical rebuilds. Preserve BSON identity, offset/write safety and existing batch behavior. MongoDB CDC stays disabled. Use [the continuation handoff](./CDC_TO_BATCH_HANDOFF.md) as the detailed CDC tracker.
 2. Keep CDC-to-batch switching parked until uncertain external requests, existing-object ownership/privileges, restricted identities and worker/client fencing are safely resolved. Candidate roles and cancellation probes do not prove delayed requests cannot execute. Continue cleanup validation only against disposable services; do not inventory or delete shared resources.
 3. Extend the read-only logical log-source delivery checks to ongoing representative coverage, exercise outage/queue/disk recovery, agree raw/snapshot/AI audit retention, and automate safe worker-scope rollout. Keep OTel; oversized-fragment reassembly and alternative collectors are parked by the November 18 user decision. See [the logging handoff](./OPERATIONS_LOGGING_HANDOFF.md) for current evidence and concrete next steps.
 4. Enforce source and tenant access before introducing cross-source linking references and linked reports.
@@ -13,7 +13,21 @@ Track the development phases, architectural milestones, and codebase optimizatio
 
 The unchecked items below are proposals, not implemented capabilities. Existing CDC and AI features have the limitations described in [README.md](./README.md).
 
-## Current checkpoint (2026-11-23)
+## Current checkpoint (2026-12-10)
+
+- Work is uncommitted, including new files. Review the existing worktree before
+  continuing; do not overwrite or discard it. Control Plane migration `0057`
+  has not been applied to the development database, and workers were not
+  restarted for the latest changes. Check service and migration state before
+  any future rollout.
+- A grouped CDC suite passed 109 tests with two SQLite row-locking tests
+  skipped, including a real Redis lock check. A later focused batch of 40
+  passed with both Redis serialization configurations. Continue batching
+  related tests and parallelizing independent roadmap work where practical.
+- On December 10, the two-test disposable MongoDB Debezium probe passed:
+  snapshot and event-shape coverage plus a single-member source-outage/recovery
+  scenario. It is not evidence for production worker fencing, replica failover,
+  oplog-loss recovery, cross-topic ordering or CDC cutover safety.
 
 - Account management is consolidated at `/control-plane/accounts/`, with
   generated usernames, unique non-archived email addresses, deactivation and
@@ -23,7 +37,7 @@ The unchecked items below are proposals, not implemented capabilities. Existing 
   are queried only after Search is submitted. The DLQ tracks supported report
   and data-source retries, with legacy and uncertain-state limitations described
   in the README. Email Audit's legacy re-queue action does not resend email.
-- Control Plane migrations through `0056`, Reports through `0016`, and
+- As of the November 23 checkpoint, Control Plane migrations through `0056`, Reports through `0016`, and
   Operations through `0010` are applied to the development database. The
   relevant idle UX, warm and periodic workers were restarted and responded.
   Recent focused suites passed 133 tests, including 17 PostgreSQL artifact and
@@ -31,6 +45,12 @@ The unchecked items below are proposals, not implemented capabilities. Existing 
 - The running Collector's supervisor, source policy and mounted configuration
   match the current source files. This is a file comparison, not confirmation
   of source coverage or end-to-end log delivery.
+- Dashboard recent pipeline history is filtered by source grants for
+  non-administrators. This does not complete source or tenant isolation across
+  the rest of the dashboard and application.
+- Operations Admins can run an on-demand, bounded log-delivery check under
+  Administration > Log sources. Counts do not prove complete delivery or
+  recovery; see the [logging handoff](./OPERATIONS_LOGGING_HANDOFF.md).
 - A read-only live check observed a healthy Collector endpoint, applied source
   revision and arrivals in 12 of 14 categories. MinIO and ScanHub startup
   events were correctly attributed; later delivery and outage/recovery behavior
@@ -83,6 +103,34 @@ The unchecked items below are proposals, not implemented capabilities. Existing 
   connector pause/resume, blocking new selected fields without a rebuild, and
   manual replay after a test-only worker crash. These do not prove automatic
   production task, source-outage or oplog-retention recovery.
+  The rebuild consumer records a snapshot-start checkpoint, rejects a
+  restarted snapshot and waits for the collection's final snapshot marker.
+  Empty collections and restart correlation still lack a safe cutover barrier.
+  An idle snapshot timed out waiting for a committed non-snapshot source offset;
+  a follow-up probe passed after a source insert, without proving idle recovery
+  or cross-topic ordering.
+  An idle probe with heartbeats timed out; resume-token checkpoint handling was
+  added afterwards; the follow-up probe was interrupted for shutdown.
+  On December 10 the isolated follow-up passed: a 32-row idle snapshot drained
+  with heartbeats, and an empty collection's idle connector checkpoint appeared
+  while its rebuild stayed gated. Cross-topic ordering and restart correlation
+  remain unproven.
+  A subsequent clean connector stop/resume replayed an update from the rebuild
+  checkpoint in the disposable probe, but its `SKIPPED` snapshot notification
+  caused the rebuild consumer to fail closed. Safe recovery remains open.
+  The rebuild drain check now also waits for already-queued MongoDB snapshot
+  notifications. This does not fence notifications arriving after the check.
+  MongoDB ingestion rejects missing or expired Kafka checkpoints before
+  warehouse changes; racing retention and production recovery remain open.
+  An isolated scheduled-helper crash also left its Redis
+  ingestion lock until expiry, delaying recovery; safe fencing remains open.
+  The connector now configures heartbeats, and a disposable single-member
+  source-outage probe passed for writes before and after the pause. It does not
+  prove checkpoint ordering, failover, oplog-loss recovery or production
+  recovery. CDC lock release now compares ownership atomically. A disposable
+  Redis test verified release and successor ownership after expiry, but does
+  not fence expired workers or delayed writes. See the handoff for evidence
+  and remaining gates.
 - Completed CDC groundwork (staging, cleanup probes, migrations `0047`–`0049`)
   is summarised here. The [handoff](./CDC_TO_BATCH_HANDOFF.md) tracks only open
   work.

@@ -37,7 +37,6 @@ from control_plane.models import (
     SourceProfile,
     SourceTable,
     SyncStatus,
-    TrackedUser,
     TransferDestination,
     UserSourceAccess,
     WarehouseDatasetMapping,
@@ -936,57 +935,6 @@ class CdcToBatchSourceStatusTests(TestCase):
                 self.assertTrue(self.source.is_active)
                 self.assertEqual(self.source.ingestion_mode, IngestionMode.CDC)
 
-    def test_pending_cutover_blocks_django_admin_metadata_mutations(self):
-        admin = get_user_model().objects.create_superuser(
-            username="transition-superuser", password="test-password"
-        )
-        self.client.force_login(admin)
-        CdcToBatchTransition.objects.create(
-            source=self.source, status=CdcToBatchTransition.Status.CUTOVER_PENDING
-        )
-        cases = [
-            ("admin:control_plane_sourceprofile_change", [self.source.pk], {}),
-            ("admin:control_plane_sourceprofile_delete", [self.source.pk], {"post": "yes"}),
-            ("admin:control_plane_sourcetable_change", [self.table.pk], {}),
-            ("admin:control_plane_sourcetable_delete", [self.table.pk], {"post": "yes"}),
-            ("admin:control_plane_sourceprofile_changelist", [], {
-                "action": "delete_selected", "_selected_action": str(self.source.pk),
-            }),
-            ("admin:control_plane_sourcetable_changelist", [], {
-                "action": "delete_selected", "_selected_action": str(self.table.pk),
-            }),
-        ]
-        for name, args, data in cases:
-            with self.subTest(name=name):
-                response = self.client.post(reverse(name, args=args), data, follow=True)
-                self.assertContains(response, "cutover is pending")
-                self.source.refresh_from_db()
-                self.table.refresh_from_db()
-                self.assertEqual(self.source.ingestion_mode, IngestionMode.CDC)
-
-    def test_django_admin_existing_source_mode_is_read_only(self):
-        admin = get_user_model().objects.create_superuser(
-            username="mode-superuser", password="test-password"
-        )
-        self.client.force_login(admin)
-        response = self.client.get(reverse("admin:control_plane_sourceprofile_change", args=[self.source.pk]))
-        self.assertEqual(response.status_code, 200)
-        self.assertNotContains(response, 'name="ingestion_mode"')
-        self.assertContains(response, "Change data capture (CDC)")
-
-    def test_django_admin_rejects_select_across_for_guarded_sources(self):
-        admin = get_user_model().objects.create_superuser(
-            username="selection-superuser", password="test-password"
-        )
-        self.client.force_login(admin)
-        response = self.client.post(
-            reverse("admin:control_plane_sourceprofile_changelist"),
-            {"action": "delete_selected", "_selected_action": str(self.source.pk), "select_across": "1"},
-            follow=True,
-        )
-        self.assertContains(response, "Select the source records explicitly for this action.")
-        self.assertTrue(SourceProfile.objects.filter(pk=self.source.pk).exists())
-
     def test_status_distinguishes_staged_tables_from_verified_staging(self):
         transition = CdcToBatchTransition.objects.create(source=self.source)
         CdcToBatchTableCheckpoint.objects.create(
@@ -1456,55 +1404,6 @@ class CdcTableRebuildAdminTests(TestCase):
             primary_key_fields=["id"],
             cdc_managed=True,
         )
-
-    def test_rebuild_start_is_not_available_as_an_admin_action(self):
-        response = self.client.get(
-            reverse("admin:control_plane_sourcetable_changelist")
-        )
-
-        self.assertEqual(response.status_code, 200)
-        self.assertNotContains(response, "Safely rebuild selected CDC warehouse tables")
-
-    def test_rebuild_checkpoint_is_visible_but_cannot_be_added_or_deleted(self):
-        recovery = CdcTableRebuild.objects.create(
-            source_table=self.table,
-            connector_name="admin-test-generation",
-            topic_prefix="admin-test-generation",
-            notification_topic="admin-test-generation.notifications",
-            consumer_group="admin-test-generation-group",
-            staging_table="source_events_admin_test",
-            status=CdcTableRebuild.Status.CUTOVER_PENDING,
-            last_error="Cutover needs attention",
-        )
-        response = self.client.get(
-            reverse("admin:control_plane_cdctablerebuild_changelist")
-        )
-        self.assertContains(response, "Cutover pending")
-        response = self.client.get(
-            reverse("admin:control_plane_cdctablerebuild_change", args=[recovery.pk])
-        )
-        self.assertContains(response, "Cutover needs attention")
-        self.assertNotContains(response, 'class="deletelink"')
-        self.assertEqual(
-            self.client.post(reverse("admin:control_plane_cdctablerebuild_add")).status_code,
-            403,
-        )
-        self.assertEqual(
-            self.client.post(
-                reverse("admin:control_plane_cdctablerebuild_change", args=[recovery.pk]),
-                {"status": CdcTableRebuild.Status.SUCCEEDED},
-            ).status_code,
-            403,
-        )
-        self.assertEqual(
-            self.client.post(
-                reverse("admin:control_plane_cdctablerebuild_delete", args=[recovery.pk]),
-                {"post": "yes"},
-            ).status_code,
-            403,
-        )
-        recovery.refresh_from_db()
-        self.assertEqual(recovery.status, CdcTableRebuild.Status.CUTOVER_PENDING)
 
 
 @override_settings(CACHES={
@@ -2731,17 +2630,15 @@ class UserStatusViewTests(TestCase):
 
     def test_toggle_deactivates_user_and_records_audit_history(self):
         response = self.client.post(
-            reverse("control_plane:user_toggle_active", args=[self.target.pk])
+            reverse("control_plane:account_toggle_active", args=[self.target_account.pk])
         )
 
         self.assertRedirects(response, reverse("control_plane:account_list"))
         self.target.refresh_from_db()
         self.assertFalse(self.target.is_active)
 
-        history = TrackedUser.history.filter(id=self.target.pk).latest()
-        self.assertFalse(history.is_active)
-        self.assertEqual(history.history_user_id, self.admin.pk)
-        self.assertEqual(history.history_change_reason, "Account deactivated by admin")
+        self.target_account.refresh_from_db()
+        self.assertFalse(self.target_account.is_active)
 
     def test_user_status_filter_shows_only_inactive_accounts(self):
         self.target.is_active = False
@@ -2804,7 +2701,7 @@ class UserStatusViewTests(TestCase):
                 )
                 html = response.content.decode()
                 manage = html.index(reverse("control_plane:account_source_access", args=[self.target_account.pk]))
-                toggle = html.index(reverse("control_plane:user_toggle_active", args=[self.target.pk]))
+                toggle = html.index(reverse("control_plane:account_toggle_active", args=[self.target_account.pk]))
                 edit = html.index(f'href="{reverse("control_plane:account_edit", args=[self.target_account.pk])}"')
                 self.assertLess(manage, toggle)
                 self.assertLess(toggle, edit)
@@ -2827,7 +2724,7 @@ class UserStatusViewTests(TestCase):
 
     def test_admin_cannot_deactivate_their_own_account(self):
         response = self.client.post(
-            reverse("control_plane:user_toggle_active", args=[self.admin.pk])
+            reverse("control_plane:account_toggle_active", args=[self.admin_account.pk])
         )
 
         self.assertRedirects(response, reverse("control_plane:account_list"))
@@ -2839,15 +2736,12 @@ class UserStatusViewTests(TestCase):
         self.target.save(update_fields=["is_active"])
 
         response = self.client.post(
-            reverse("control_plane:user_toggle_active", args=[self.target.pk])
+            reverse("control_plane:account_toggle_active", args=[self.target_account.pk])
         )
 
         self.assertRedirects(response, reverse("control_plane:account_list"))
         self.target.refresh_from_db()
         self.assertTrue(self.target.is_active)
-        history = TrackedUser.history.filter(id=self.target.pk).latest()
-        self.assertTrue(history.is_active)
-        self.assertEqual(history.history_change_reason, "Account reactivated by admin")
 
 
 @override_settings(CACHES={

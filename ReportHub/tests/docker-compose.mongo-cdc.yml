@@ -100,6 +100,9 @@ services:
       FIELD_ENCRYPTION_KEY: ${MONGO_CDC_TEST_FIELD_KEY:?Required isolated test encryption key}
       MONGO_CDC_TEST_PASSWORD: ${MONGO_CDC_TEST_PASSWORD:?Required isolated test password}
       KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+      KAFKA_CONNECT_URL: http://connect:8083
+      CLICKHOUSE_USER: mongo_cdc_test
+      CLICKHOUSE_PASSWORD: ${MONGO_CDC_TEST_PASSWORD:?Required isolated test password}
       REDIS_URL: redis://redis:6379/0
     volumes:
       - ..:/app:ro

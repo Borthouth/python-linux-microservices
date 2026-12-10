@@ -34,7 +34,7 @@
                 <!-- Restricted to System Admin / Superuser only -->
                 {% if request.user.is_staff or request.user.is_superuser %}
                     <div class="relative h-full flex items-center" x-data="{ open: false }">
-                        <button @click="open = !open" @click.away="open = false" type="button" class="h-full flex items-center space-x-1.5 border-b-2 transition-all {% if request.resolver_match.url_name in 'source_list,source_add,source_create,source_edit,source_delete,source_sync,source_status,source_toggle_active,source_cdc_to_batch_status,source_cdc_to_batch_staging,warehouse_list,warehouse_field_selection,pipeline_automation_list,pipeline_automation_create,pipeline_automation_edit,pipeline_automation_toggle,pipeline_automation_run,pipeline_automation_delete' %}border-indigo-500 text-white{% else %}border-transparent text-slate-300 hover:text-white hover:border-slate-600{% endif %}">
+                        <button @click="open = !open" @click.away="open = false" type="button" class="h-full flex items-center space-x-1.5 border-b-2 transition-all {% if request.resolver_match.url_name in 'source_list,source_create,source_edit,source_delete,source_sync,source_status,source_toggle_active,source_cdc_to_batch_status,source_cdc_to_batch_staging,warehouse_list,warehouse_field_selection,pipeline_automation_list,pipeline_automation_create,pipeline_automation_edit,pipeline_automation_toggle,pipeline_automation_run,pipeline_automation_delete' %}border-indigo-500 text-white{% else %}border-transparent text-slate-300 hover:text-white hover:border-slate-600{% endif %}">
                             <span>Data &amp; Pipelines</span>
                             <svg class="h-4 w-4 transition-transform duration-200" :class="{'rotate-180': open}" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 9l-7 7-7-7" /></svg>
                         </button>
@@ -69,7 +69,7 @@
                     </div>
 
                     <div class="relative h-full flex items-center" x-data="{ open: false }">
-                        <button @click="open = !open" @click.away="open = false" type="button" class="h-full flex items-center space-x-1.5 border-b-2 transition-all {% if request.resolver_match.url_name in 'user_management,user_edit,user_edit_access,account_list,account_edit,profile_list,profile_create,profile_edit,permission_list,audit_log,email_audit_logs,file_delivery_audit' %}border-indigo-500 text-white{% else %}border-transparent text-slate-300 hover:text-white hover:border-slate-600{% endif %}">
+                        <button @click="open = !open" @click.away="open = false" type="button" class="h-full flex items-center space-x-1.5 border-b-2 transition-all {% if request.resolver_match.url_name in 'account_list,account_edit,profile_list,profile_create,profile_edit,permission_list,audit_log,email_audit_logs,file_delivery_audit' %}border-indigo-500 text-white{% else %}border-transparent text-slate-300 hover:text-white hover:border-slate-600{% endif %}">
                             <span>Governance</span>
                             <svg class="h-4 w-4 transition-transform duration-200" :class="{'rotate-180': open}" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 9l-7 7-7-7" /></svg>
                         </button>

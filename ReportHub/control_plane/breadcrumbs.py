@@ -24,10 +24,6 @@ BREADCRUMB_REGISTRY = {
         {"name": "Reports", "url": "reports:report_list"},
         {"name": "Report Runs", "url": ""},
     ],
-    "user_management": [
-        {"name": "Dashboard", "url": "control_plane:dashboard"},
-        {"name": "Users & Access", "url": ""},
-    ],
     "account_list": [
         {"name": "Dashboard", "url": "control_plane:dashboard"},
         {"name": "Control Plane Accounts", "url": ""},
@@ -66,16 +62,6 @@ BREADCRUMB_REGISTRY = {
         {"name": "Shared Access Profiles", "url": "control_plane:profile_list"},
         {"name": "Permission Catalogue", "url": ""},
     ],
-    "user_edit": [
-        {"name": "Dashboard", "url": "control_plane:dashboard"},
-        {"name": "Users & Access", "url": "control_plane:user_management"},
-        {"name": "Edit User", "url": ""},
-    ],
-    "user_edit_access": [
-        {"name": "Dashboard", "url": "control_plane:dashboard"},
-        {"name": "Users & Access", "url": "control_plane:user_management"},
-        {"name": "Edit User Access", "url": ""},
-    ],
     "password_change": [
         {"name": "Dashboard", "url": "control_plane:dashboard"},
         {"name": "User Profile", "url": "control_plane:user_profile"},
@@ -88,11 +74,6 @@ BREADCRUMB_REGISTRY = {
     "source_list": [
         {"name": "Dashboard", "url": "control_plane:dashboard"},
         {"name": "Data Sources", "url": ""},
-    ],
-    "source_add": [
-        {"name": "Dashboard", "url": "control_plane:dashboard"},
-        {"name": "Data Sources", "url": "control_plane:source_list"},
-        {"name": "Add Data Source", "url": ""},
     ],
     "source_create": [
         {"name": "Dashboard", "url": "control_plane:dashboard"},

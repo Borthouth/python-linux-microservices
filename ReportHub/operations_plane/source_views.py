@@ -1,6 +1,7 @@
 import json
 import logging
 import os
+from datetime import timedelta
 from uuid import uuid4
 
 from django import forms
@@ -8,13 +9,15 @@ from django.contrib import messages
 from django.core.exceptions import PermissionDenied
 from django.db import transaction
 from django.shortcuts import redirect, render
+from django.utils import timezone
 from django.views.decorators.http import require_http_methods
 
 from operations_plane.breadcrumbs import get_operations_breadcrumbs
+from operations_plane.log_store import LogStoreUnavailable, delivery_summary
 from operations_plane.models import OperationsLogSources, OperationsUser
 from operations_plane.source_status import collection_status, control_directory
 from operations_plane.views import operations_user_required
-from otel.source_policy import SOURCE_CHOICES, default_sources
+from otel.source_policy import SOURCE_CATEGORIES, SOURCE_CHOICES, default_sources
 
 
 logger = logging.getLogger(__name__)
@@ -25,6 +28,20 @@ class LogSourcesForm(forms.Form):
         choices=[(key, label) for key, label, _ in SOURCE_CHOICES],
         required=False,
         widget=forms.CheckboxSelectMultiple,
+    )
+
+
+class DeliveryCheckForm(forms.Form):
+    hours = forms.IntegerField(
+        min_value=1,
+        max_value=168,
+        initial=24,
+        widget=forms.NumberInput(attrs={
+            'min': 1,
+            'max': 168,
+            'class': 'rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white',
+        }),
+        label='Event-time lookback (hours)',
     )
 
 
@@ -49,11 +66,28 @@ def log_sources_view(request):
         raise PermissionDenied
 
     selection = OperationsLogSources.objects.filter(pk=1).first()
+    delivery_check_attempted = (
+        request.method == 'POST' and request.POST.get('action') == 'delivery-check'
+    )
     form = LogSourcesForm(
-        request.POST if request.method == 'POST' else None,
+        request.POST if request.method == 'POST' and not delivery_check_attempted else None,
         initial={'enabled_sources': selection.enabled_sources if selection else default_sources()},
     )
-    if request.method == 'POST' and form.is_valid():
+    delivery_check_form = DeliveryCheckForm(
+        request.POST if delivery_check_attempted else None,
+        initial={'hours': 24},
+    )
+    delivery_rows = None
+    delivery_check_error = ''
+    if delivery_check_attempted and delivery_check_form.is_valid():
+        range_end = timezone.now()
+        range_start = range_end - timedelta(hours=delivery_check_form.cleaned_data['hours'])
+        try:
+            delivery_rows = delivery_summary(range_start, range_end)
+        except LogStoreUnavailable:
+            delivery_check_error = 'ClickHouse log storage is unavailable; no delivery results were produced.'
+
+    if request.method == 'POST' and not delivery_check_attempted and form.is_valid():
         try:
             with transaction.atomic():
                 selection, _ = OperationsLogSources.objects.select_for_update().get_or_create(
@@ -73,6 +107,24 @@ def log_sources_view(request):
 
     status = collection_status(selection)
     applied = status['applied']
+    delivery_check_result = None
+    if delivery_rows is not None:
+        observed = {row['source_category']: row for row in delivery_rows}
+        delivery_check_result = {
+            'range_start': range_start,
+            'range_end': range_end,
+            'categories': [
+                {
+                    'key': key,
+                    'label': label,
+                    'state': next(category['state'] for category in status['categories'] if category['key'] == key),
+                    'event_count': observed[key]['event_count'] if key in observed else 0,
+                    'first_event_time': observed[key]['first_event_time'] if key in observed else None,
+                    'last_event_time': observed[key]['last_event_time'] if key in observed else None,
+                }
+                for key, label in SOURCE_CATEGORIES
+            ],
+        }
     if applied and request.session.get('operations_log_sources_confirmed_revision') != str(selection.revision):
         messages.success(request, 'Collector confirmed these choices.')
         request.session['operations_log_sources_confirmed_revision'] = str(selection.revision)
@@ -84,4 +136,8 @@ def log_sources_view(request):
         'applied': applied,
         'pending': status['pending'],
         'status_error': status['status_error'],
+        'delivery_check_form': delivery_check_form,
+        'delivery_check_attempted': delivery_check_attempted,
+        'delivery_check_result': delivery_check_result,
+        'delivery_check_error': delivery_check_error,
     })

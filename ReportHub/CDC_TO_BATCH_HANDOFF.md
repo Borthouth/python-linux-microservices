@@ -1,6 +1,6 @@
 # CDC and CDC-to-batch continuation handoff
 
-Last updated: 2026-11-27
+Last updated: 2026-12-10
 
 ## Goal and current status
 
@@ -32,6 +32,25 @@ request stopped. Do not use cleanup against production or shared resources.
 end-to-end tests pass; preserve existing batch sources and the mode-change gate.
 Check the worktree and service state before starting.
 
+Stopping checkpoint, December 10: changes are uncommitted, including new
+files; preserve the existing worktree. Migration `0057` has not been applied
+to the development database and existing workers were not restarted for these
+changes. Check service and migration state before any deployment. Group related
+tests into a single run and parallelize independent tasks where practical.
+
+Resume with these unresolved safety problems:
+
+1. Design and validate snapshot-generation correlation across connector
+   restart, including the observed `SKIPPED` notification and a notification
+   arriving after the drain check. Do not treat queue drain as a publication
+   fence.
+2. Establish an evidence-backed empty-collection completion barrier; neither a
+   collection scan notification nor a missing final record proves it is safe.
+3. Address stale workers, lock expiry and delayed external writes with a real
+   fence, then exercise actual worker recovery, oplog loss, concurrent writes
+   and historical rebuilds using disposable services. The passing outage
+   probe covers only a single member and writes outside the pause.
+
 Agreed replica-set approach: the customer enters the full MongoDB connection
 string they already use, including `replicaSet` for replica sets. ReportHub must
 not hardcode `rs0` and must not silently rewrite the URI.
@@ -61,6 +80,16 @@ resubmitted task replayed and committed the event. Kafka group reassignment
 temporarily failed during recovery. This does not exercise production ingestion
 or prove automatic task recovery.
 
+On December 10, the host-run disposable Debezium probe passed both snapshot/event
+shape coverage and a single-member MongoDB source-outage recovery scenario. The
+combined probe verified a 32-row idle snapshot, insert/update/delete mapping,
+rebuild/replay behavior, a clean stop/resume, skipped-snapshot rejection, queued
+notification draining, field-selection gates, Kafka retention gaps, and worker
+restart replay. The source-outage probe verified writes before and after a pause
+and source/consumer/warehouse recovery. These are disposable integration checks,
+not proof of production failover, oplog-retention recovery, cross-topic ordering,
+restart correlation, worker fencing, or automated cutover.
+
 The expanded probe also validated rebuild-stage mapping, multi-partition topic
 rejection, unknown-field rejection followed by metadata review and replay,
 and an update during connector pause captured after resume. Pause/resume is not
@@ -68,18 +97,143 @@ a source outage or an oplog-retention recovery test. It now verifies that
 selecting a new warehouse field is blocked pending a coordinated rebuild and
 that previously selected fields continue updating while deselected. The
 consumer also rejects missing or mismatched warehouse types rather than silently
-adding columns without historical data.
+adding columns without historical data. MongoDB ingestion now also rejects
+missing or out-of-retention Kafka offsets and incomplete assignments before
+creating or modifying a warehouse table. A rebuilt generation may start at its
+saved checkpoint only while that checkpoint is retained; this does not prove
+retention cannot race with active consumption.
+
+The rebuild consumer now records the Kafka position of the initial snapshot
+start notification (migration `0057`), rejects another start at a different
+position, and requires valid data and notification partition metadata and
+snapshot checkpoints. Aborted, skipped and unobserved starts fail closed.
+It also persists a final snapshot marker from the collection topic and waits
+for it as well as the completion notification before choosing an end offset;
+Kafka retention gaps fail closed. Empty collections do not produce that marker
+and cannot yet complete. The marker does not by itself prove safe correlation
+across a connector restart or validate the full rebuild/cutover workflow.
+The disposable probe verified a 32-row snapshot, rejection of a second start
+notification, and rejection after Kafka discarded part of the snapshot. An
+additional check waits for a committed, non-snapshot Connect source offset, but
+its durability and ordering relative to both topics are not yet proven. A
+follow-up probe drained the 32-row snapshot and a subsequent insert after a
+non-snapshot offset was observed.
+
+A test-only Celery task also exercised the scheduled ingestion helper against
+real services with external-operation tracking disabled; it did not bypass the
+normal task's MongoDB gate. A worker killed after its ClickHouse write but
+before its Kafka commit left the source ingestion lock in Redis; a restarted
+worker queued a retry rather than consuming immediately. Do not clear that lock
+without proving old work has ended. Production task execution, tracking,
+automatic recovery and fencing remain unvalidated.
 
 Next step: validate production worker failure/restart and snapshot completion,
 then implement and test the coordinated rebuild, historical backfill and oplog
 recovery. Preserve the MongoDB worker gate in normal deployments.
 
-November 27 checkpoint: the latest grouped run passed 63 focused tests and
-the disposable MongoDB, Debezium, Kafka, Redis and
-ClickHouse probe; an earlier grouped run passed 68 focused tests. The probe's
-Celery task is test-only and does not prove production ingestion or automatic
-retry. Existing services were left running and workers were not restarted for
-these incomplete changes. MongoDB CDC and CDC-to-batch switching remain gated.
+December 10 checkpoint: the previously interrupted disposable probe passed.
+With heartbeats enabled, an idle 32-row snapshot drained into staging and the
+empty collection's idle connector checkpoint was observed, although its rebuild
+remained gated because it has no final snapshot marker. The probe also repeated
+the test-only worker crash and replay checks. This does not establish
+cross-topic ordering, safe restart correlation, production worker recovery or
+an empty-collection cutover barrier. The isolated test containers were removed;
+the existing development services and data were not changed.
+
+December 10 connector recovery follow-up: after draining the 32-row snapshot,
+the disposable probe stopped the connector, updated a source document while it
+was stopped, then resumed it. An experimental active consumer started from the
+saved rebuild checkpoint and applied the update to the staging table. Debezium
+also emitted an initial-snapshot `SKIPPED` notification on resume; the rebuild
+consumer rejected it without committing that notification. The probe advanced
+the disposable notification group manually only to test a separate synthetic
+restart notification; this is not a production recovery procedure. Design and
+prove safe handling of a resumed connector's notification before enabling
+rebuilds. This was a clean stop/resume after snapshot drain, not a crash during
+snapshot, production cutover, or proof of cross-topic ordering. The complete
+isolated probe passed and cleaned up its own containers.
+
+December 10 notification-drain fix: a rebuild could report that its snapshot
+was drained while restart notifications were already queued behind the current
+batch. MongoDB rebuilds now also wait for the notification consumer to reach
+the current topic end, and reject missing or invalid notification offsets
+without committing the batch. The previously failing focused regression and a
+grouped run of 68 MongoDB and relational CDC tests passed. The disposable
+Debezium/Kafka probe also passed with a backlog followed by a restarted-snapshot
+notification. A separate grouped run of 36 task and control-plane tests passed
+with an isolated local-memory cache; it did not test Redis behavior. This check
+is not a fence: a new notification can still arrive after the end-offset check
+and before publication. Connector restart correlation, concurrent cutover and
+external-write fencing remain open; the production gate remains closed.
+
+December 10 recovery hardening: the MongoDB connector now requests a 10-second
+heartbeat. The isolated snapshot probe passed using the actual connector
+configuration, including the idle 32-row snapshot and the gated empty
+collection. The MongoDB rebuild consumer validates the snapshot and Kafka
+checkpoints before creating its staging table; the wider rebuild task is still
+gated.
+
+CDC ingestion and rebuild lock release now uses an atomic owner-token check.
+An expired owner cannot delete a successor's Redis or local-memory lock;
+unsupported cache backends fail closed and missing or replaced locks are
+logged. A disposable Redis 7 test verified acquisition, contention, owner
+release and preservation of a successor's lock after actual expiry, using both
+default and compressed serialization. This is not a deployment fence: an
+expired or paused worker and its delayed external requests can still execute.
+
+An isolated single-member MongoDB outage probe paused and resumed its MongoDB
+container without issuing writes during the pause. The warehouse rows and
+source checkpoint stayed stable during the pause; after resume, the experimental
+consumer applied the subsequent insert and update in Kafka partition order.
+The consumer offset advanced from 2 to 4, and the final rows matched. The
+source checkpoint changed, but inequality of opaque checkpoints does not prove
+the preceding event was durably checkpointed or establish cross-topic ordering.
+An earlier timed-out write was observed after resume, demonstrating that a
+timeout is not proof the write failed. This probe does not test replica failover,
+oplog exhaustion, production-worker recovery or safe cutover. Its disposable
+resources were removed.
+
+The final grouped CDC, rebuild, ingestion and lock run passed 108 tests with
+two SQLite row-locking tests skipped. Migration consistency was checked with an
+in-memory database. MongoDB CDC and CDC-to-batch switching remain disabled.
+The grouped run used SQLite and a local-memory cache, except for the opt-in
+real-Redis lock check. The row-locking skips require a suitable database for
+concurrency validation. A subsequent grouped run of 40 tests passed with both
+Redis serialization configurations. To rerun the real-Redis check against a
+disposable instance, from `ReportHub/` use:
+
+```bash
+DJANGO_SETTINGS_MODULE=tests.integration.mongo_cdc_settings \
+REPORTHUB_CDC_LOCK_REDIS_URL=redis://127.0.0.1:PORT/9 \
+./venv/bin/python manage.py test etl.test_cdc_ingestion_lock.CdcIngestionRealRedisTests
+```
+
+Replace `PORT` with the disposable Redis port; the test uses and deletes only a
+unique test key. It is skipped unless the URL is provided.
+
+Debezium 3.5.2 source review: the MongoDB snapshot implementation sends its
+successful collection-scan notification without a scanned-row count, including
+for an empty collection. The initial-snapshot notification service assigns a
+new UUID to each notification rather than sharing a snapshot-run ID. These
+fields therefore cannot by themselves prove an empty snapshot or correlate a
+restart with the earlier snapshot. See the upstream
+[MongoDB snapshot implementation](https://github.com/debezium/debezium/blob/v3.5.2.Final/debezium-connector-mongodb/src/main/java/io/debezium/connector/mongodb/MongoDbSnapshotChangeEventSource.java)
+and [notification service](https://github.com/debezium/debezium/blob/v3.5.2.Final/debezium-connector-common/src/main/java/io/debezium/pipeline/notification/InitialSnapshotNotificationService.java).
+
+November 27 checkpoint: the latest grouped run passed 69 focused tests. A
+previous disposable MongoDB, Debezium, Kafka, Redis and ClickHouse probe timed
+out waiting for the additional source-offset check on an idle snapshot. A
+follow-up passed after inserting a post-snapshot event, including an initially
+empty collection which remained gated. An idle test with heartbeats also timed
+out. Debezium's MongoDB source shows that heartbeat offsets can use a resume
+token with no timestamp; validation now recognizes a BSON-encoded token without
+logging its contents. A follow-up isolated probe was interrupted for the
+requested shutdown before it completed. The cause of the timeout and
+source-offset ordering guarantees remain unverified.
+The probe's Celery task is test-only and does not prove production ingestion or
+automatic retry. Existing services were left running and workers were not
+restarted for these incomplete changes. MongoDB CDC and CDC-to-batch switching
+remain gated.
 
 November 27 update: existing ReportHub, ScanHub and test containers were
 started without resetting volumes. A grouped run passed 64 focused tests and

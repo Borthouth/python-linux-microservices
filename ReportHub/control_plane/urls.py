@@ -5,7 +5,6 @@ from .views import (
     accounts,
     sources, 
     dashboard, 
-    users, 
     audit, 
     pipeline_automations,
     warehouse,
@@ -72,15 +71,10 @@ urlpatterns = [
     path('dashboard/fragment/pipelines/', dashboard.active_pipelines_fragment, name='active_pipelines_fragment'),
     path('dashboard/fragment/reports/', dashboard.active_reports_fragment, name='active_reports_fragment'),
 
-    # User management URLs
-    path('users/', users.user_management_view, name='user_management'),
-    path('users/<int:user_id>/toggle-active/', users.user_toggle_active_view, name='user_toggle_active'),
-    path('users/<int:user_id>/edit/', users.user_edit_view, name='user_edit'),  
-    path('users/<int:user_id>/access/', users.user_edit_access_view, name='user_edit_access'),
-    path('password-change/', users.password_change_view, name='password_change'),
     path('profile/', accounts.account_profile_view, name='user_profile'),
     path('accounts/', accounts.account_list_view, name='account_list'),
     path('accounts/archived/', accounts.archived_accounts_view, name='archived_accounts'),
+    path('accounts/<int:account_id>/toggle-active/', accounts.account_toggle_active_view, name='account_toggle_active'),
     path('accounts/<int:account_id>/archive/', accounts.account_archive_view, name='account_archive'),
     path('accounts/<int:account_id>/restore/', accounts.account_restore_view, name='account_restore'),
     path('accounts/<int:account_id>/', accounts.account_edit_view, name='account_edit'),
@@ -97,7 +91,6 @@ urlpatterns = [
     
     # Source management URLs
     path('sources/', sources.source_list_view, name='source_list'),
-    path('sources/add/', sources.source_create_view, name='source_add'),
     path('sources/create/', sources.source_create_view, name='source_create'),
     path('sources/<int:pk>/edit/', cdc_transition.source_edit_with_metadata_guard, name='source_edit'),
     path('sources/<int:pk>/delete/', cdc_transition.source_delete_with_metadata_guard, name='source_delete'),

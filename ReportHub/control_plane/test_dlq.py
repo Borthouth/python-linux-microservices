@@ -1,4 +1,3 @@
-import json
 from types import SimpleNamespace
 from unittest.mock import patch
 from uuid import uuid4
@@ -168,41 +167,13 @@ class DeadLetterQueueTests(TestCase):
         self.assertNotContains(response, "Source failed")
         self.assertContains(response, "Details available to administrators.")
 
-    @patch("control_plane.views.dlq.get_redis_client")
-    def test_report_without_execution_does_not_offer_retry(self, redis_client):
-        redis_client.return_value.keys.return_value = []
+    def test_report_without_execution_does_not_offer_retry(self):
         DeadLetterTask.objects.create(
             original_task_id=str(uuid4()), task_name=REPORT_TASK, target_id=str(uuid4()),
         )
         response = self.client.get(reverse("control_plane:dlq_list"))
         self.assertContains(response, "Retry details unavailable")
         self.assertNotContains(response, ">Re-queue</button>")
-
-    @patch("control_plane.views.dlq.get_redis_client")
-    def test_list_filters_legacy_entries_and_formats_date(self, redis_client):
-        client = redis_client.return_value
-        client.keys.return_value = [b"dlq:task:old"]
-        client.get.return_value = json.dumps({
-            "id": "old", "task_name": "old.task", "failed_at": "2024-01-02T03:04:05Z",
-            "traceback": "old failure",
-        }).encode()
-        failure = self.record_failure()
-        failure.status = DeadLetterTask.Status.SUCCEEDED
-        failure.save(update_fields=["status"])
-        url = reverse("control_plane:dlq_list")
-        response = self.client.get(url, {"status": "failed"})
-        self.assertContains(response, "old.task")
-        self.assertContains(response, "Jan 2, 2024 03:04:05")
-        self.assertContains(response, "Retry details unavailable")
-        self.assertNotContains(response, SOURCE_TASK)
-        self.client.post(reverse("control_plane:dlq_requeue", args=["old"]))
-        self.client.post(reverse("control_plane:dlq_requeue", args=[failure.pk]))
-        client.delete.assert_not_called()
-        failure.refresh_from_db()
-        self.assertEqual(failure.status, DeadLetterTask.Status.SUCCEEDED)
-        response = self.client.get(url, {"status": "succeeded"})
-        self.assertContains(response, SOURCE_TASK)
-        self.assertNotContains(response, "old.task")
 
     @patch("etl.tasks.introspect_source_schema_task.apply_async")
     def test_retry_requires_admin_post_and_active_idle_source(self, publish):
