@@ -1,0 +1,43 @@
+{% extends "operations_plane/base.html" %}
+{% load static %}
+{% block title %}Live Logs | ReportHub Operations Plane{% endblock %}
+{% block content %}
+<section class="mb-6 flex flex-wrap items-end justify-between gap-4">
+    <div>
+        <p class="text-xs font-semibold uppercase tracking-wider text-indigo-300">Operations workspace</p>
+        <h1 class="mt-2 text-3xl font-extrabold text-white">Live logs</h1>
+        <p class="mt-3 max-w-3xl text-sm leading-6 text-slate-400">A bounded view of recently received events, oldest to newest. Updates about every 5 seconds; use Search for a complete investigation.</p>
+    </div>
+    {% include "operations_plane/logs/components/log_store_status.html" with live=True %}
+</section>
+<section class="mb-5 rounded-2xl border border-slate-800 bg-slate-900/60 p-5">
+    <form method="get" class="grid items-end gap-4 sm:grid-cols-2 lg:grid-cols-3">
+        {% include "operations_plane/logs/components/filter_field.html" with field=form.source %}
+        {% include "operations_plane/logs/components/filter_field.html" with field=form.service %}
+        {% include "operations_plane/logs/components/filter_field.html" with field=form.severity %}
+        {% include "operations_plane/logs/components/filter_field.html" with field=form.text %}
+        {% include "operations_plane/logs/components/filter_field.html" with field=form.limit %}
+        <button class="rounded-xl bg-indigo-600 px-4 py-3 text-sm font-semibold text-white hover:bg-indigo-500">Apply filters</button>
+    </form>
+</section>
+<div data-live-source-status>{% include "operations_plane/logs/components/source_summary.html" %}</div>
+<section data-live-feed data-endpoint="{% url 'operations_plane:live_logs_data' %}" class="mt-5 rounded-2xl border border-slate-800 bg-slate-900/60 p-5">
+    <div class="mb-4 flex flex-wrap items-center justify-between gap-3">
+        <div>
+            <h2 class="text-lg font-semibold text-white">Recent events <span data-feed-status class="ml-2 text-xs text-indigo-300" role="status">Connecting</span></h2>
+            <p data-feed-note class="mt-2 text-xs text-slate-400">This view retains at most {{ form.limit.value|default:25 }} entries. Older entries remain searchable.</p>
+            <p data-feed-checked class="mt-1 text-xs text-slate-500"></p>
+        </div>
+        <button type="button" data-pause-live class="rounded-xl border border-indigo-500/40 bg-indigo-500/10 px-4 py-2 text-sm font-semibold text-indigo-200 hover:bg-indigo-500/20">Pause live view</button>
+    </div>
+    <p class="mb-3 text-xs leading-5 text-slate-400">Pause freezes this browser only; log collection continues. Scrolling away from the latest entries or opening an event also pauses the view. A connected store confirms query access, not active ingestion.</p>
+    <p data-selected-source-state class="mb-3 text-xs text-slate-400"></p>
+    <p data-feed-error class="mb-4 hidden text-sm text-rose-300" role="alert"></p>
+    <div data-feed-scroll class="max-h-[32rem] overflow-auto">
+        {% include "operations_plane/logs/components/log_table.html" with live=True %}
+    </div>
+    <p data-feed-empty class="mt-4 hidden text-sm text-slate-400">No matching events received in the last 24 hours. Check the source settings or use Log search for older history.</p>
+</section>
+<noscript><p class="mt-4 text-amber-300">Live updates require JavaScript. Log search remains available without it.</p></noscript>
+{% endblock %}
+{% block javascript %}<script src="{% static 'operations_plane/js/live_logs.js' %}{% if operations_tailwind_cdn_enabled %}?v={% now 'U' %}{% endif %}" defer></script>{% endblock %}

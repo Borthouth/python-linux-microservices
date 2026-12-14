@@ -1,16 +1,22 @@
 from django.contrib import messages
-from django.contrib.auth import get_user_model
-from django.contrib.auth.decorators import login_required, user_passes_test
+from django.contrib.auth import update_session_auth_hash
+from django.contrib.auth.decorators import login_required
+from django.contrib.auth.forms import PasswordChangeForm
+from django.contrib.auth.password_validation import password_validators_help_texts
+from django.contrib.auth.views import LoginView
 from django.core.exceptions import ValidationError
 from django.core.paginator import Paginator
 from django.db import IntegrityError, transaction
 from django.db.models import Q
-from django.http import Http404, HttpResponseBadRequest
+from django.http import Http404
 from django.shortcuts import get_object_or_404, redirect, render
+from django.urls import reverse
 from django.utils import timezone
 from django.views.decorators.http import require_GET, require_POST
 
-from control_plane.access import effective_announcement_permissions
+from control_plane.access import (
+    effective_announcement_permissions, has_profile_permission, profile_permission_by_method, profile_permission_required,
+)
 from control_plane.forms.accounts import (
     ControlPlaneProfileForm,
     ControlPlaneProfileSourceAccessForm,
@@ -22,17 +28,19 @@ from control_plane.models import (
     ControlPlaneProfile,
     ControlPlaneProfileSourceAccess,
     ControlPlaneUser,
-    UserSourceAccess,
 )
 from control_plane.utils import add_email_conflict_error, user_identity, validate_control_plane_email
 
 
-def _is_admin(user):
-    return user.is_staff or user.is_superuser
+class ControlPlaneLoginView(LoginView):
+    def get_default_redirect_url(self):
+        if not has_profile_permission(self.request.user, "view_dashboard"):
+            return reverse("control_plane:user_profile")
+        return super().get_default_redirect_url()
 
 
 @login_required
-@user_passes_test(_is_admin)
+@profile_permission_by_method("view_accounts", "manage_accounts")
 def account_list_view(request):
     if request.method == "POST":
         form = ControlPlaneUserForm(request.POST)
@@ -79,7 +87,7 @@ def account_list_view(request):
 
 
 @login_required
-@user_passes_test(_is_admin)
+@profile_permission_required("manage_accounts")
 @transaction.atomic
 def account_edit_view(request, account_id):
     account = get_object_or_404(
@@ -93,23 +101,6 @@ def account_edit_view(request, account_id):
         account=account,
     )
     if request.method == "POST" and form.is_valid():
-        if (
-            account.auth_user.is_active
-            and (not form.cleaned_data["is_active"] or not form.cleaned_data["is_staff"])
-            and account.auth_user.is_staff
-        ):
-            other_admin_exists = (
-                get_user_model().objects.filter(is_active=True)
-                .filter(Q(is_staff=True) | Q(is_superuser=True))
-                .exclude(pk=account.auth_user_id)
-                .exists()
-            )
-            if not other_admin_exists:
-                form.add_error(
-                    None,
-                    "You cannot deactivate or remove staff access from the last active system administrator.",
-                )
-
         if not form.errors:
             try:
                 form.save(request.user)
@@ -131,7 +122,7 @@ def account_edit_view(request, account_id):
 
 
 @login_required
-@user_passes_test(_is_admin)
+@profile_permission_required("manage_accounts")
 @require_POST
 @transaction.atomic
 def account_toggle_active_view(request, account_id):
@@ -145,17 +136,6 @@ def account_toggle_active_view(request, account_id):
         return redirect("control_plane:account_list")
 
     deactivate = account.auth_user.is_active
-    if deactivate and account.auth_user.is_staff:
-        another_active_admin_exists = (
-            get_user_model().objects.filter(is_active=True)
-            .filter(Q(is_staff=True) | Q(is_superuser=True))
-            .exclude(pk=account.auth_user_id)
-            .exists()
-        )
-        if not another_active_admin_exists:
-            messages.error(request, "You cannot deactivate the last active system administrator.")
-            return redirect("control_plane:account_list")
-
     account.auth_user.is_active = not account.auth_user.is_active
     account.auth_user.save(update_fields=["is_active"])
     account.is_active = account.auth_user.is_active
@@ -169,56 +149,7 @@ def account_toggle_active_view(request, account_id):
 
 
 @login_required
-@user_passes_test(_is_admin)
-@transaction.atomic
-def account_source_access_view(request, account_id):
-    account = get_object_or_404(
-        ControlPlaneUser.objects.select_for_update().select_related("auth_user"),
-        pk=account_id, archived_at__isnull=True,
-    )
-    form = ControlPlaneProfileSourceAccessForm()
-    if request.method == "POST":
-        action = request.POST.get("action")
-        if action == "save":
-            form = ControlPlaneProfileSourceAccessForm(request.POST)
-            if form.is_valid():
-                grant, created = UserSourceAccess.objects.get_or_create(
-                    user=account.auth_user,
-                    source=form.cleaned_data["source"],
-                    defaults={
-                        "role": form.cleaned_data["role"],
-                        "created_by": request.user,
-                        "updated_by": request.user,
-                    },
-                )
-                if not created:
-                    grant.role = form.cleaned_data["role"]
-                    grant.updated_by = request.user
-                    grant._history_user = request.user
-                    grant.save(update_fields=["role", "updated_by", "updated_at"])
-                messages.success(request, f"Data source access updated for {user_identity(account.auth_user)['label']}.")
-                return redirect("control_plane:account_source_access", account_id=account.pk)
-        elif action == "remove":
-            if not request.POST.get("grant_id", "").isdigit():
-                return HttpResponseBadRequest("Invalid source access grant.")
-            grant = get_object_or_404(
-                UserSourceAccess, user=account.auth_user, pk=request.POST.get("grant_id"),
-            )
-            grant._history_user = request.user
-            grant.delete()
-            messages.success(request, f"Data source access removed for {user_identity(account.auth_user)['label']}.")
-            return redirect("control_plane:account_source_access", account_id=account.pk)
-        else:
-            messages.error(request, "Invalid source access action.")
-    return render(request, "control_plane/accounts/account_source_access.html", {
-        "account": account,
-        "form": form,
-        "grants": account.auth_user.source_access.select_related("source").order_by("source__name"),
-    })
-
-
-@login_required
-@user_passes_test(_is_admin)
+@profile_permission_required("view_accounts")
 @require_GET
 def archived_accounts_view(request):
     query = request.GET.get("q", "").strip()
@@ -237,7 +168,7 @@ def archived_accounts_view(request):
 
 
 @login_required
-@user_passes_test(_is_admin)
+@profile_permission_required("manage_accounts")
 @require_POST
 @transaction.atomic
 def account_archive_view(request, account_id):
@@ -257,7 +188,7 @@ def account_archive_view(request, account_id):
 
 
 @login_required
-@user_passes_test(_is_admin)
+@profile_permission_required("manage_accounts")
 @require_POST
 def account_restore_view(request, account_id):
     try:
@@ -320,7 +251,27 @@ def account_profile_view(request):
 
 
 @login_required
-@user_passes_test(_is_admin)
+def account_password_change_view(request):
+    get_object_or_404(
+        ControlPlaneUser,
+        auth_user=request.user,
+        is_active=True,
+        archived_at__isnull=True,
+    )
+    form = PasswordChangeForm(request.user, request.POST or None)
+    if request.method == "POST" and form.is_valid():
+        user = form.save()
+        update_session_auth_hash(request, user)
+        messages.success(request, "Your password was updated.")
+        return redirect("control_plane:user_profile")
+    return render(request, "control_plane/password_change.html", {
+        "form": form,
+        "password_requirements": password_validators_help_texts(),
+    })
+
+
+@login_required
+@profile_permission_by_method("view_profiles", "manage_accounts")
 def profile_list_view(request):
     if request.method == "POST":
         return profile_create_view(request)
@@ -343,7 +294,7 @@ def profile_list_view(request):
 
 
 @login_required
-@user_passes_test(_is_admin)
+@profile_permission_required("manage_accounts")
 def profile_create_view(request):
     if request.method == "POST":
         form = ControlPlaneProfileForm(request.POST)
@@ -359,7 +310,7 @@ def profile_create_view(request):
 
 
 @login_required
-@user_passes_test(_is_admin)
+@profile_permission_required("manage_accounts")
 def profile_edit_view(request, profile_id):
     profile = get_object_or_404(ControlPlaneProfile, pk=profile_id)
     grant_form = ControlPlaneProfileSourceAccessForm()
@@ -404,7 +355,7 @@ def profile_edit_view(request, profile_id):
 
 
 @login_required
-@user_passes_test(_is_admin)
+@profile_permission_required("manage_accounts")
 @require_POST
 def profile_source_remove_view(request, profile_id, grant_id):
     grant = get_object_or_404(
@@ -418,7 +369,7 @@ def profile_source_remove_view(request, profile_id, grant_id):
 
 
 @login_required
-@user_passes_test(_is_admin)
+@profile_permission_required("view_profiles")
 @require_GET
 def permission_list_view(request):
     query = request.GET.get("q", "").strip()

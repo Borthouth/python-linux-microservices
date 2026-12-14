@@ -97,13 +97,13 @@
                             <span class="block text-xs text-slate-500 mt-1">{{ candidate.rebuild.get_status_display }}</span>
                         </td>
                         <td class="py-4 px-4 whitespace-nowrap">
-                            <form method="post" action="{% url 'control_plane:cdc_cleanup_scan' candidate.rebuild.pk %}">
+                            {% if can_manage_cleanup and 'manage_cdc_cleanup' in control_permissions %}<form method="post" action="{% url 'control_plane:cdc_cleanup_scan' candidate.rebuild.pk %}">
                                 {% csrf_token %}
                                 <input type="hidden" name="return_to" value="attempt">
                                 <button type="submit" class="px-3 py-1.5 rounded-lg border border-sky-500/30 bg-sky-500/10 text-sky-300 hover:bg-sky-500/20 text-xs font-medium">
                                     Scan resources
                                 </button>
-                            </form>
+                            </form>{% endif %}
                         </td>
                     </tr>
                     {% empty %}

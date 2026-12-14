@@ -1,24 +1,28 @@
 import pymysql
 import psycopg2
-from django.contrib.auth.decorators import login_required, user_passes_test
+from uuid import uuid4
+from django.contrib.auth.decorators import login_required
+from django.db import transaction
+from django.views.decorators.http import require_POST
 from django.shortcuts import render, get_object_or_404, redirect
 from django.core.paginator import Paginator
 from django.db.models import Q
 from django.utils import timezone
 from django.contrib import messages
-from control_plane.models import SourceProfile, DbChoice, SyncStatus
+from control_plane.access import authorized_source_ids, profile_permission_required, source_role_required
+from control_plane.models import (
+    ControlPlaneProfile, ControlPlaneProfileMembership, ControlPlaneProfileSourceAccess,
+    ControlPlaneUser, Role, SourceProfile, DbChoice, SyncStatus,
+)
 from control_plane.forms import SourceProfileForm
 
 from etl.tasks import test_source_connection_task, introspect_source_schema_task
 
 
-def is_admin(user):
-    return user.is_staff or user.is_superuser
-
 @login_required
-@user_passes_test(is_admin)
+@profile_permission_required("view_sources")
 def source_list_view(request):
-    sources_qs = SourceProfile.objects.all().order_by('name')
+    sources_qs = SourceProfile.objects.filter(pk__in=authorized_source_ids(request.user)).order_by('name')
     search_query = request.GET.get('q', '').strip()
     status_filter = request.GET.get('status', '')
     if search_query:
@@ -36,6 +40,9 @@ def source_list_view(request):
     paginator = Paginator(sources_qs, 15) # 15 items per page
     page_number = request.GET.get('page')
     page_obj = paginator.get_page(page_number)
+    manageable = set(authorized_source_ids(request.user, role=Role.ADMIN))
+    for source in page_obj:
+        source.can_manage = source.pk in manageable
 
     context = {
         'page_obj': page_obj,
@@ -49,17 +56,31 @@ def source_list_view(request):
     return render(request, 'control_plane/source_list.html', context)
 
 @login_required
-@user_passes_test(is_admin)
+@profile_permission_required("manage_sources")
+@transaction.atomic
 def source_create_view(request):
     if request.method == 'POST':
         form = SourceProfileForm(request.POST)
         if form.is_valid():
             saved_profile = form.save()
+            account = ControlPlaneUser.objects.get(auth_user=request.user)
+            access_profile = ControlPlaneProfile.objects.create(
+                name=f"Source owner {uuid4().hex}",
+                description=f"Creator access for source {saved_profile.pk}.",
+                created_by=request.user, updated_by=request.user,
+            )
+            ControlPlaneProfileMembership.objects.create(
+                user=account, profile=access_profile, created_by=request.user, updated_by=request.user,
+            )
+            ControlPlaneProfileSourceAccess.objects.create(
+                profile=access_profile, source=saved_profile, role=Role.ADMIN,
+                created_by=request.user, updated_by=request.user,
+            )
             
             if 'save_and_test' in request.POST:
                 saved_profile.last_sync_status = SyncStatus.RUNNING
                 saved_profile.save(update_fields=['last_sync_status'])
-                test_source_connection_task.delay(saved_profile.pk)
+                transaction.on_commit(lambda: test_source_connection_task.delay(saved_profile.pk))
                 
                 # Mark in session that this profile is doing a connection test, not a sync
                 request.session[f'is_connection_test_{saved_profile.pk}'] = True
@@ -74,7 +95,8 @@ def source_create_view(request):
     return render(request, 'control_plane/source_edit.html', {'form': form})
 
 @login_required
-@user_passes_test(is_admin)
+@profile_permission_required("manage_sources")
+@source_role_required(Role.ADMIN)
 def source_edit_view(request, pk):
     profile = get_object_or_404(SourceProfile, pk=pk)
     if request.method == 'POST':
@@ -101,7 +123,8 @@ def source_edit_view(request, pk):
     return render(request, 'control_plane/source_edit.html', {'form': form, 'profile': profile})
 
 @login_required
-@user_passes_test(is_admin)
+@profile_permission_required("manage_sources")
+@source_role_required(Role.ADMIN)
 def source_delete_view(request, pk):
     profile = get_object_or_404(SourceProfile, pk=pk)
     if request.method == 'POST':
@@ -113,7 +136,9 @@ def source_delete_view(request, pk):
     return render(request, 'control_plane/source_confirm_delete.html', {'profile': profile})
 
 @login_required
-@user_passes_test(is_admin)
+@profile_permission_required("manage_sources")
+@source_role_required(Role.ADMIN)
+@require_POST
 def source_toggle_active_view(request, pk):
     profile = get_object_or_404(SourceProfile, pk=pk)
     profile.is_active = not profile.is_active
@@ -123,7 +148,9 @@ def source_toggle_active_view(request, pk):
     return redirect('control_plane:source_list')
 
 @login_required
-@user_passes_test(is_admin)
+@profile_permission_required("run_source_sync")
+@source_role_required(Role.ADMIN)
+@require_POST
 def source_sync_view(request, pk):
     profile = get_object_or_404(SourceProfile, pk=pk)
     
@@ -144,7 +171,8 @@ def source_sync_view(request, pk):
     return redirect('control_plane:source_list')
 
 @login_required
-@user_passes_test(is_admin)
+@profile_permission_required("view_sources")
+@source_role_required()
 def source_status_view(request, pk):
     source = get_object_or_404(SourceProfile, pk=pk)
     

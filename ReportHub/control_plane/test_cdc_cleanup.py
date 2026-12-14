@@ -13,6 +13,8 @@ from control_plane.models import (
     IngestionMode,
     SourceProfile,
     SourceTable,
+    ControlPlaneUser, ControlPlaneProfile, ControlPlaneProfileMembership,
+    ControlPlaneProfilePermission, ControlPlaneProfileSourceAccess, Role,
 )
 from control_plane.tasks import _claim_cleanup_task
 from etl.cdc_cleanup import scan_cleanup_resources
@@ -34,6 +36,14 @@ class CdcResourceCleanupViewTests(TestCase):
             database_name="test_db",
             username="test_user",
             ingestion_mode=IngestionMode.CDC,
+        )
+        account = ControlPlaneUser.objects.create(auth_user=self.admin, username="cleanup-admin")
+        self.profile = ControlPlaneProfile.objects.create(name="Cleanup administrators")
+        ControlPlaneProfileMembership.objects.create(user=account, profile=self.profile)
+        for code in ("view_cdc_cleanup", "manage_cdc_cleanup", "manage_sources"):
+            ControlPlaneProfilePermission.objects.create(profile=self.profile, permission_id=code)
+        ControlPlaneProfileSourceAccess.objects.create(
+            profile=self.profile, source=self.source, role=Role.ADMIN,
         )
         self.table = SourceTable.objects.create(
             source=self.source,
@@ -153,6 +163,7 @@ class CdcResourceCleanupViewTests(TestCase):
             host="localhost", port=5432, database_name="test_db",
             username="test_user", is_active=False,
         )
+        ControlPlaneProfileSourceAccess.objects.create(profile=self.profile, source=inactive, role=Role.VIEWER)
         table = SourceTable.objects.create(source=inactive, table_name="events")
         rebuild = CdcTableRebuild.objects.create(
             source_table=table, connector_name="inactive-connector",
@@ -169,6 +180,7 @@ class CdcResourceCleanupViewTests(TestCase):
                 name=f"Cleanup source {index:02}", db_type=DbChoice.POSTGRESQL,
                 host="localhost", port=5432, database_name="test_db", username="test_user",
             )
+            ControlPlaneProfileSourceAccess.objects.create(profile=self.profile, source=source, role=Role.VIEWER)
             table = SourceTable.objects.create(source=source, table_name="events")
             CdcTableRebuild.objects.create(
                 source_table=table, connector_name=f"connector-{index}",
@@ -198,6 +210,7 @@ class CdcResourceCleanupViewTests(TestCase):
             name="Other source", db_type=DbChoice.POSTGRESQL, host="localhost",
             port=5432, database_name="other_db", username="test_user",
         )
+        ControlPlaneProfileSourceAccess.objects.create(profile=self.profile, source=other, role=Role.VIEWER)
         other_table = SourceTable.objects.create(source=other, table_name="other_events")
         other_rebuild = CdcTableRebuild.objects.create(
             source_table=other_table, connector_name="other-connector",
@@ -350,9 +363,9 @@ class CdcResourceCleanupViewTests(TestCase):
         cleanup.refresh_from_db()
         self.assertEqual(cleanup.status, CdcResourceCleanup.Status.SCANNING)
 
-    def test_cleanup_pages_require_staff(self):
+    def test_cleanup_pages_require_profile_permission(self):
         cleanup = CdcResourceCleanup.objects.create(rebuild=self.rebuild)
-        viewer = get_user_model().objects.create_user(username="cleanup-viewer")
+        viewer = get_user_model().objects.create_user(username="cleanup-viewer", is_staff=True)
         self.client.force_login(viewer)
         for url in (
             reverse("control_plane:cdc_cleanup_list"),
@@ -360,7 +373,7 @@ class CdcResourceCleanupViewTests(TestCase):
             reverse("control_plane:cdc_cleanup_attempt", args=[cleanup.pk]),
         ):
             with self.subTest(url=url):
-                self.assertEqual(self.client.get(url).status_code, 302)
+                self.assertEqual(self.client.get(url).status_code, 403)
 
     def test_source_actions_return_to_source_without_changing_safety_checks(self):
         source_url = reverse("control_plane:cdc_cleanup_source", args=[self.source.pk])

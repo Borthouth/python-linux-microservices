@@ -1,6 +1,6 @@
 from django.urls import path
 
-from operations_plane import log_views, source_views, views
+from operations_plane import account_views, log_views, source_views, views
 
 
 app_name = 'operations_plane'
@@ -9,6 +9,14 @@ urlpatterns = [
     path('', views.dashboard_view, name='dashboard'),
     path('login/', views.login_view, name='login'),
     path('logout/', views.logout_view, name='logout'),
+    path('account/', account_views.my_account, name='my_account'),
+    path('administration/accounts/', account_views.accounts, name='accounts'),
+    path('administration/accounts/new/', account_views.account_edit, name='account_create'),
+    path('administration/accounts/<int:account_id>/', account_views.account_edit, name='account_edit'),
+    path('administration/profiles/', account_views.profiles, name='profiles'),
+    path('administration/profiles/new/', account_views.profile_edit, name='profile_create'),
+    path('administration/profiles/<int:profile_id>/', account_views.profile_edit, name='profile_edit'),
+    path('administration/profiles/<int:profile_id>/delete/', account_views.profile_delete, name='profile_delete'),
     path(
         'widgets/preferences/',
         views.update_widget_preferences,

@@ -37,9 +37,7 @@ class ControlPlaneAuthenticationForm(AuthenticationForm):
                 password=password,
             )
 
-            if len(accounts) > 1:
-                user = None
-            elif account and (
+            if not account or (
                 not account.is_active
                 or user is None
                 or user.pk != account.auth_user_id

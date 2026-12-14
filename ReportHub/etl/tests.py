@@ -77,6 +77,7 @@ from etl.cdc import (
     _required_field_names,
     _record_from_message,
     _topic_name,
+    _validate_cdc_consumer_offsets,
     MongoReplicaSetCheck,
     build_debezium_connector_config,
     check_mongodb_cdc_readiness,
@@ -1237,7 +1238,16 @@ class CdcConsumerTests(SimpleTestCase):
             },
         )
         self.consumer = MagicMock()
-        self.consumer.assignment.return_value = {("topic", 0)}
+        self.partition = TopicPartition(self.message.topic, 0)
+        self.consumer.assignment.return_value = {self.partition}
+        self.consumer.partitions_for_topic.return_value = {0}
+        self.consumer.beginning_offsets.side_effect = lambda partitions: {
+            partition: 0 for partition in partitions
+        }
+        self.consumer.end_offsets.side_effect = lambda partitions: {
+            partition: 10 for partition in partitions
+        }
+        self.consumer.committed.return_value = None
         self.consumer.poll.return_value = {object(): [self.message]}
 
     def test_existing_batch_table_is_not_dropped_for_cdc(self):
@@ -1327,7 +1337,13 @@ class CdcConsumerTests(SimpleTestCase):
             notification_partition,
         }
         consumer.partitions_for_topic.return_value = {0}
-        consumer.end_offsets.return_value = {data_partition: 1}
+        consumer.beginning_offsets.side_effect = lambda partitions: {
+            partition: 0 for partition in partitions
+        }
+        consumer.end_offsets.side_effect = lambda partitions: {
+            partition: 1 for partition in partitions
+        }
+        consumer.committed.return_value = None
         consumer.position.return_value = 1
         kafka_consumer.return_value = consumer
         recovery = SimpleNamespace(
@@ -1389,7 +1405,15 @@ class CdcConsumerTests(SimpleTestCase):
         ]
         consumer = MagicMock()
         consumer.poll.return_value = {partition: messages}
-        consumer.assignment.return_value = {partition}
+        consumer.assignment.return_value = {partition, TopicPartition("rebuild-generation.notifications", 0)}
+        consumer.partitions_for_topic.return_value = {0}
+        consumer.beginning_offsets.side_effect = lambda partitions: {
+            item: 0 for item in partitions
+        }
+        consumer.end_offsets.side_effect = lambda partitions: {
+            item: 2 for item in partitions
+        }
+        consumer.committed.return_value = None
         consumer.position.return_value = 2
         kafka_consumer.return_value = consumer
         recovery = SimpleNamespace(
@@ -1418,6 +1442,111 @@ class CdcConsumerTests(SimpleTestCase):
             [[1, "snapshot", 1, 0]],
         )
         consumer.commit.assert_called_once()
+
+    @patch("etl.cdc._create_cdc_table", return_value=("`stage`", ["event_id", "value"]))
+    @patch("etl.cdc._required_field_names", return_value=["event_id", "value"])
+    @patch("etl.cdc.KafkaConsumer")
+    def test_relational_rebuild_rejects_lost_snapshot_or_notification_offsets(
+        self, kafka_consumer, required_fields, create_table
+    ):
+        data = TopicPartition("rebuild-generation.public.events", 0)
+        notification = TopicPartition("rebuild-generation.notifications", 0)
+        consumer = kafka_consumer.return_value
+        consumer.assignment.return_value = {data, notification}
+        consumer.partitions_for_topic.return_value = {0}
+        consumer.poll.return_value = {}
+        consumer.end_offsets.side_effect = lambda partitions: {item: 10 for item in partitions}
+        consumer.committed.return_value = None
+        recovery = SimpleNamespace(
+            pk=7, topic_prefix="rebuild-generation", connector_name="rebuild-generation",
+            notification_topic=notification.topic, consumer_group="rebuild-group",
+            staging_table="stage", snapshot_end_offsets={}, status="SNAPSHOTTING",
+            Status=SimpleNamespace(SNAPSHOTTING="SNAPSHOTTING", CUTOVER_PENDING="CUTOVER_PENDING"),
+            save=MagicMock(),
+        )
+        for missing in (data, notification):
+            with self.subTest(topic=missing.topic):
+                consumer.reset_mock()
+                create_table.reset_mock()
+                consumer.beginning_offsets.side_effect = lambda partitions: {
+                    item: int(item == missing) for item in partitions
+                }
+                client = MagicMock()
+                with self.assertRaisesRegex(RuntimeError, "outside Kafka retention"):
+                    consume_cdc_table_rebuild_batch(recovery, self.profile, self.table, client, 10)
+                create_table.assert_not_called()
+                client.insert.assert_not_called()
+                consumer.commit.assert_not_called()
+                recovery.save.assert_not_called()
+
+    @patch("etl.cdc._create_cdc_table", return_value=("`stage`", ["event_id", "value"]))
+    @patch("etl.cdc._required_field_names", return_value=["event_id", "value"])
+    @patch("etl.cdc.KafkaConsumer")
+    def test_rebuild_rejects_partially_committed_topic(
+        self, kafka_consumer, required_fields, create_table
+    ):
+        data_topic = "rebuild-generation.public.events"
+        notification_topic = "rebuild-generation.notifications"
+        consumer = kafka_consumer.return_value
+        consumer.partitions_for_topic.side_effect = lambda topic: (
+            {0, 1} if topic == data_topic else {0}
+        )
+        consumer.assignment.return_value = {
+            TopicPartition(data_topic, 0), TopicPartition(data_topic, 1),
+            TopicPartition(notification_topic, 0),
+        }
+        consumer.poll.return_value = {}
+        consumer.beginning_offsets.side_effect = lambda partitions: {item: 0 for item in partitions}
+        consumer.end_offsets.side_effect = lambda partitions: {item: 10 for item in partitions}
+        consumer.committed.side_effect = lambda partition: (
+            None if partition == TopicPartition(data_topic, 1) else 5
+        )
+        recovery = SimpleNamespace(
+            pk=7, topic_prefix="rebuild-generation", connector_name="rebuild-generation",
+            notification_topic=notification_topic, consumer_group="rebuild-group",
+            staging_table="stage", snapshot_end_offsets={}, status="SNAPSHOTTING",
+            Status=SimpleNamespace(SNAPSHOTTING="SNAPSHOTTING", CUTOVER_PENDING="CUTOVER_PENDING"),
+            save=MagicMock(),
+        )
+        client = MagicMock()
+        with self.assertRaisesRegex(RuntimeError, "incomplete committed partition offsets"):
+            consume_cdc_table_rebuild_batch(recovery, self.profile, self.table, client, 10)
+        create_table.assert_not_called()
+        client.insert.assert_not_called()
+        consumer.commit.assert_not_called()
+        recovery.save.assert_not_called()
+
+    @patch("etl.cdc._create_cdc_table", return_value=("`stage`", ["event_id", "value"]))
+    @patch("etl.cdc._required_field_names", return_value=["event_id", "value"])
+    @patch("etl.cdc.KafkaConsumer")
+    def test_rebuild_rejects_expired_cutover_checkpoint_even_if_consumer_is_current(
+        self, kafka_consumer, required_fields, create_table
+    ):
+        data = TopicPartition("rebuild-generation.public.events", 0)
+        notification = TopicPartition("rebuild-generation.notifications", 0)
+        consumer = kafka_consumer.return_value
+        consumer.assignment.return_value = {data, notification}
+        consumer.partitions_for_topic.return_value = {0}
+        consumer.poll.return_value = {}
+        consumer.beginning_offsets.side_effect = lambda partitions: {
+            item: 5 if item == data else 0 for item in partitions
+        }
+        consumer.end_offsets.side_effect = lambda partitions: {item: 10 for item in partitions}
+        consumer.committed.return_value = 7
+        consumer.position.return_value = 7
+        recovery = SimpleNamespace(
+            pk=7, topic_prefix="rebuild-generation", connector_name="rebuild-generation",
+            notification_topic=notification.topic, consumer_group="rebuild-group",
+            staging_table="stage", snapshot_end_offsets={"0": 4}, status="CUTOVER_PENDING",
+            Status=SimpleNamespace(SNAPSHOTTING="SNAPSHOTTING", CUTOVER_PENDING="CUTOVER_PENDING"),
+            save=MagicMock(),
+        )
+        client = MagicMock()
+        with self.assertRaisesRegex(RuntimeError, "outside Kafka retention"):
+            consume_cdc_table_rebuild_batch(recovery, self.profile, self.table, client, 10)
+        create_table.assert_not_called()
+        client.insert.assert_not_called()
+        consumer.commit.assert_not_called()
 
     @patch("etl.cdc._create_cdc_table", return_value=("`warehouse_events`", ["event_id", "value"]))
     @patch("etl.cdc._required_field_names", return_value=["event_id", "value"])
@@ -1463,6 +1592,9 @@ class CdcConsumerTests(SimpleTestCase):
         consumer = MagicMock()
         consumer.assignment.return_value = {partition}
         consumer.committed.return_value = None
+        consumer.partitions_for_topic.return_value = {0}
+        consumer.beginning_offsets.return_value = {partition: 0}
+        consumer.end_offsets.return_value = {partition: 10}
         consumer.poll.side_effect = [{}, {partition: [message]}]
         kafka_consumer.return_value = consumer
         self.table.cdc_connector_name = connector_name
@@ -1492,6 +1624,110 @@ class CdcConsumerTests(SimpleTestCase):
         consumer.seek.assert_called_once_with(partition, 1)
         consumer.commit.assert_called_once()
         clickhouse_client.insert.assert_called_once()
+
+    @patch("etl.cdc._create_cdc_table", return_value=("`warehouse_events`", ["event_id", "value"]))
+    @patch("etl.cdc._required_field_names", return_value=["event_id", "value"])
+    @patch("etl.cdc.KafkaConsumer")
+    def test_relational_ingestion_rejects_lost_offsets_before_warehouse_changes(
+        self, kafka_consumer, required_fields, create_table
+    ):
+        kafka_consumer.return_value = self.consumer
+        for db_type in (DbChoice.POSTGRESQL, DbChoice.MYSQL, DbChoice.MSSQL, DbChoice.ORACLE):
+            self.profile.db_type = db_type
+            partition = TopicPartition(_topic_name(self.profile, self.table), 0)
+            self.consumer.assignment.return_value = {partition}
+            self.consumer.beginning_offsets.side_effect = lambda partitions: {
+                item: 8 for item in partitions
+            }
+            for committed, checkpoint in ((None, None), (7, None), (None, {"0": 7})):
+                with self.subTest(db_type=db_type, committed=committed, checkpoint=checkpoint):
+                    self.consumer.reset_mock()
+                    create_table.reset_mock()
+                    self.consumer.committed.return_value = committed
+                    client = MagicMock()
+                    with self.assertRaisesRegex(RuntimeError, "outside Kafka retention"):
+                        _consume_source_cdc_group(
+                            self.profile, client, [self.table], 10, "group",
+                            initial_offsets=checkpoint,
+                        )
+                    create_table.assert_not_called()
+                    client.insert.assert_not_called()
+                    self.consumer.commit.assert_not_called()
+
+    @patch("etl.cdc._create_cdc_table", return_value=("`warehouse_events`", ["event_id", "value"]))
+    @patch("etl.cdc._required_field_names", return_value=["event_id", "value"])
+    @patch("etl.cdc.KafkaConsumer")
+    def test_relational_ingestion_requires_all_topic_partitions(
+        self, kafka_consumer, required_fields, create_table
+    ):
+        kafka_consumer.return_value = self.consumer
+        self.consumer.partitions_for_topic.return_value = {0, 1}
+        client = MagicMock()
+        with self.assertRaisesRegex(RuntimeError, "partition assignment for every"):
+            _consume_source_cdc_group(self.profile, client, [self.table], 10, "group")
+        create_table.assert_not_called()
+        client.insert.assert_not_called()
+        self.consumer.commit.assert_not_called()
+
+        self.consumer.assignment.return_value.add(TopicPartition(self.message.topic, 1))
+        self.assertEqual(_consume_source_cdc_group(
+            self.profile, client, [self.table], 10, "group",
+        ), 1)
+        client.insert.assert_called_once()
+        self.consumer.commit.assert_called_once()
+
+    @patch("etl.cdc._create_cdc_table", return_value=("`warehouse_events`", ["event_id", "value"]))
+    @patch("etl.cdc._required_field_names", return_value=["event_id", "value"])
+    @patch("etl.cdc.KafkaConsumer")
+    def test_relational_ingestion_rejects_partially_committed_topic(
+        self, kafka_consumer, required_fields, create_table
+    ):
+        kafka_consumer.return_value = self.consumer
+        new_partition = TopicPartition(self.message.topic, 1)
+        self.consumer.partitions_for_topic.return_value = {0, 1}
+        self.consumer.assignment.return_value = {self.partition, new_partition}
+        self.consumer.committed.side_effect = lambda partition: (
+            None if partition == new_partition else 5
+        )
+        client = MagicMock()
+        with self.assertRaisesRegex(RuntimeError, "incomplete committed partition offsets"):
+            _consume_source_cdc_group(self.profile, client, [self.table], 10, "group")
+        create_table.assert_not_called()
+        client.insert.assert_not_called()
+        self.consumer.commit.assert_not_called()
+
+        for committed in (None, 5):
+            with self.subTest(committed=committed):
+                self.consumer.committed.side_effect = None
+                self.consumer.committed.return_value = committed
+                self.assertEqual(
+                    _consume_source_cdc_group(self.profile, client, [self.table], 10, "group"),
+                    1,
+                )
+
+    def test_new_topic_can_start_alongside_existing_topic(self):
+        new_topic = "reporthub-source-12.public.new_events"
+        partitions = {
+            self.partition, TopicPartition(self.message.topic, 1),
+            TopicPartition(new_topic, 0), TopicPartition(new_topic, 1),
+        }
+        self.consumer.assignment.return_value = partitions
+        self.consumer.committed.side_effect = lambda partition: (
+            5 if partition.topic == self.message.topic else None
+        )
+        _validate_cdc_consumer_offsets(
+            self.consumer, {self.message.topic: {0, 1}, new_topic: {0, 1}},
+        )
+
+    def test_rebuild_checkpoint_can_initialize_missing_partition_offsets(self):
+        partitions = {self.partition, TopicPartition(self.message.topic, 1)}
+        self.consumer.assignment.return_value = partitions
+        self.consumer.committed.side_effect = lambda partition: (
+            5 if partition == self.partition else None
+        )
+        _validate_cdc_consumer_offsets(
+            self.consumer, {self.message.topic: {0, 1}}, {"0": 3, "1": 4},
+        )
 
     @patch("etl.cdc._create_cdc_table", return_value=("`warehouse_events`", ["event_id", "value"]))
     @patch("etl.cdc._required_field_names", return_value=["event_id", "value"])
@@ -1568,6 +1804,37 @@ class MongoCdcConsumerTests(SimpleTestCase):
                 "after": json_util.dumps(document) if document is not None else None,
             },
         )
+
+    @patch("etl.cdc._create_cdc_table")
+    @patch("etl.cdc._required_field_names", return_value=["_id", "count", "nested"])
+    @patch("etl.cdc.KafkaConsumer")
+    def test_rebuild_rejects_expired_cutover_checkpoint_with_current_offsets(
+        self, kafka_consumer, required_fields, create_table,
+    ):
+        data = TopicPartition("rebuild.analytics.events", 0)
+        notification = TopicPartition("rebuild.notifications", 0)
+        kafka_consumer.return_value = self.consumer
+        self.consumer.assignment.return_value = {data, notification}
+        self.consumer.beginning_offsets.side_effect = lambda partitions: {
+            item: 5 if item == data else 0 for item in partitions
+        }
+        self.consumer.committed.return_value = 7
+        self.consumer.poll.return_value = {}
+        recovery = SimpleNamespace(
+            pk=7, topic_prefix="rebuild", connector_name="rebuild",
+            notification_topic=notification.topic, consumer_group="rebuild-group",
+            staging_table="stage", snapshot_end_offsets={"0": 4},
+            snapshot_start_offset={"partition": 0, "offset": 0},
+            snapshot_last_offset=2, snapshot_completed=True, status="CUTOVER_PENDING",
+            Status=SimpleNamespace(SNAPSHOTTING="SNAPSHOTTING", CUTOVER_PENDING="CUTOVER_PENDING"),
+            save=MagicMock(),
+        )
+        client = MagicMock()
+        with self.assertRaisesRegex(RuntimeError, "outside Kafka retention"):
+            consume_cdc_table_rebuild_batch(recovery, self.profile, self.table, client, 10)
+        create_table.assert_not_called()
+        client.insert.assert_not_called()
+        self.consumer.commit.assert_not_called()
 
     @patch("etl.cdc._create_cdc_table", return_value=("`events`", ["_id", "count", "nested"]))
     @patch("etl.cdc._required_field_names", return_value=["_id", "count", "nested"])
@@ -1927,7 +2194,8 @@ class MongoCdcConsumerTests(SimpleTestCase):
             self.message(0, self.object_id, "r", {"_id": self.object_id, "count": 1}),
         ]}
         self.consumer.end_offsets.side_effect = lambda partitions: (
-            {partition: 3 for partition in partitions} if len(partitions) == 2 else {}
+            {partition: 3 for partition in partitions}
+            if len(partitions) == 2 or data_partition in partitions else {}
         )
         with self.assertRaisesRegex(RuntimeError, "could not check notification offsets"):
             consume_cdc_table_rebuild_batch(
@@ -6549,6 +6817,61 @@ class BoundedIngestionTests(TestCase):
         self.assertEqual(sum("DROP TABLE" in command for command in commands), 1)
         self.assertEqual(sum("RENAME TABLE" in command for command in commands), 1)
         engine.dispose()
+
+    @patch("etl.tasks.set_task_progress")
+    @patch("etl.tasks.create_source_engine")
+    @patch("etl.tasks.clickhouse_connect.get_client")
+    @patch("etl.tasks.ingest_source_to_clickhouse_task.apply_async")
+    def test_keyset_preserves_large_integer_keys_with_float_columns(
+        self, apply_async, get_client, create_engine, set_progress
+    ):
+        for first_id in (2**53 + 1, 2**53 + 3):
+            with self.subTest(first_id=first_id):
+                source = SourceProfile.objects.create(
+                    name=f"Large key {first_id}", db_type=DbChoice.MYSQL,
+                    host="localhost", port=3306, database_name="test_db",
+                    username="test_user",
+                )
+                table = SourceTable.objects.create(
+                    source=source, schema_name="test_db", table_name="items",
+                    primary_key_fields=["id"],
+                )
+                SourceField.objects.create(table=table, field_name="id", data_type="BIGINT")
+                SourceField.objects.create(table=table, field_name="value", data_type="FLOAT")
+                engine = sa.create_engine("sqlite:///:memory:")
+                with engine.begin() as connection:
+                    connection.execute(sa.text(
+                        "CREATE TABLE items (id INTEGER PRIMARY KEY, value REAL)"
+                    ))
+                    connection.execute(
+                        sa.text("INSERT INTO items (id, value) VALUES (:id, 1.5)"),
+                        [{"id": first_id}, {"id": first_id + 1}],
+                    )
+                create_engine.return_value = engine
+                client = get_client.return_value
+                client.reset_mock()
+                client.query.side_effect = [
+                    SimpleNamespace(result_rows=[[0]]),
+                    SimpleNamespace(result_rows=[[0]]),
+                    SimpleNamespace(result_rows=[[1]]),
+                ]
+                apply_async.reset_mock()
+                with patch("etl.tasks.get_etl_logger"), patch.object(engine, "dispose"):
+                    ingest_source_to_clickhouse_task.apply(
+                        args=[source.pk], kwargs={"batch_size": 1}, throw=True
+                    ).get()
+                    continuation = apply_async.call_args.kwargs
+                    ingest_source_to_clickhouse_task.apply(
+                        args=continuation["args"], kwargs=continuation["kwargs"], throw=True
+                    ).get()
+                self.assertEqual(
+                    [call.args[1] for call in client.insert.call_args_list],
+                    [[[first_id, 1.5]], [[first_id + 1, 1.5]]],
+                )
+                self.assertEqual(
+                    continuation["kwargs"]["last_key_values"], [str(first_id)]
+                )
+                engine.dispose()
 
     @patch("etl.tasks.set_task_progress")
     @patch("etl.tasks.create_source_engine")

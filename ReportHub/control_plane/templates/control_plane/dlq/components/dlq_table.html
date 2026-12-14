@@ -42,7 +42,7 @@
                                 class="px-3 py-1.5 bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-medium rounded-lg border border-slate-700 transition-all">
                                     Inspect
                                 </a>
-                            {% if task.retryable %}
+                            {% if task.retryable and 'retry_dlq' in control_permissions %}
                             <form method="post" action="{% url 'control_plane:dlq_retry' task.id %}" onsubmit="return confirm('Retry this task? Report runs may send emails or deliver files again.');">
                                 {% csrf_token %}
                                 <button type="submit" class="px-3 py-1.5 bg-sky-500/10 hover:bg-sky-500/20 text-sky-400 border border-sky-500/20 text-xs font-medium rounded-lg transition-all shadow-sm">Re-queue</button>

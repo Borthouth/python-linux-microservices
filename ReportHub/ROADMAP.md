@@ -4,22 +4,76 @@ Track the development phases, architectural milestones, and codebase optimizatio
 
 ## Suggested next priorities
 
-1. Resume MongoDB CDC parity: resolve snapshot/restart correlation, empty-collection completion and worker/external-write fencing; then validate recovery and historical rebuilds. Preserve BSON identity, offset/write safety and existing batch behavior. MongoDB CDC stays disabled. Use [the continuation handoff](./CDC_TO_BATCH_HANDOFF.md) as the detailed CDC tracker.
-2. Keep CDC-to-batch switching parked until uncertain external requests, existing-object ownership/privileges, restricted identities and worker/client fencing are safely resolved. Candidate roles and cancellation probes do not prove delayed requests cannot execute. Continue cleanup validation only against disposable services; do not inventory or delete shared resources.
-3. Extend the read-only logical log-source delivery checks to ongoing representative coverage, exercise outage/queue/disk recovery, agree raw/snapshot/AI audit retention, and automate safe worker-scope rollout. Keep OTel; oversized-fragment reassembly and alternative collectors are parked by the November 18 user decision. See [the logging handoff](./OPERATIONS_LOGGING_HANDOFF.md) for current evidence and concrete next steps.
-4. Enforce source and tenant access before introducing cross-source linking references and linked reports.
-5. Evaluate explicit incremental strategies and S3/Parquet sources where their source guarantees and operational costs justify them.
-6. Extend AI layouts or diagnostics and dashboard navigation where they improve the existing workflows.
+1. Address relational CDC topic partition-history safety: changing a topic's
+   partition count can remap keys and cause older warehouse rows to win.
+   The risk is demonstrated but not automatically detected or repaired; see
+   [the CDC handoff](./CDC_TO_BATCH_HANDOFF.md). Do not resize or recreate
+   existing CDC topics in place.
+2. Resume MongoDB CDC parity: resolve snapshot/restart correlation, empty-collection completion and worker/external-write fencing; then validate recovery and historical rebuilds. Preserve BSON identity, offset/write safety and existing batch behavior. MongoDB CDC stays disabled. Use [the continuation handoff](./CDC_TO_BATCH_HANDOFF.md) as the detailed CDC tracker.
+3. Keep CDC-to-batch switching parked until uncertain external requests, existing-object ownership/privileges, restricted identities and worker/client fencing are safely resolved. Candidate roles and cancellation probes do not prove delayed requests cannot execute. Continue cleanup validation only against disposable services; do not inventory or delete shared resources.
+4. Extend the read-only logical log-source delivery checks to ongoing representative coverage, exercise outage/queue/disk recovery, agree raw/snapshot/AI audit retention, and automate safe worker-scope rollout. Keep OTel; oversized-fragment reassembly and alternative collectors are parked by the November 18 user decision. See [the logging handoff](./OPERATIONS_LOGGING_HANDOFF.md) for current evidence and concrete next steps.
+5. Enforce source and tenant access before introducing cross-source linking references and linked reports.
+6. Evaluate explicit incremental strategies and S3/Parquet sources where their source guarantees and operational costs justify them.
+7. Extend AI layouts or diagnostics and dashboard navigation where they improve the existing workflows.
 
 The unchecked items below are proposals, not implemented capabilities. Existing CDC and AI features have the limitations described in [README.md](./README.md).
 
-## Current checkpoint (2026-12-10)
+## Current checkpoint (2026-12-14)
 
-- Work is uncommitted, including new files. Review the existing worktree before
-  continuing; do not overwrite or discard it. Control Plane migration `0057`
-  has not been applied to the development database, and workers were not
-  restarted for the latest changes. Check service and migration state before
-  any future rollout.
+- ReportHub, ScanHub and the test fixtures were stopped after all ten workers
+  reported no active, reserved or scheduled tasks. Containers and data volumes
+  were preserved. CDC is paused; verify source-log retention and connector
+  catch-up before relying on warehouse freshness after restart.
+- The grouped CDC, batch, account, profile, dashboard, Operations log-screen
+  and report regression passed 266 tests against a unique PostgreSQL test
+  database. Migration consistency passed. This was not the full project suite.
+- Batch keyset continuation now preserves large integer keys when selected
+  columns include floats; the previous row-wise conversion could round keys
+  and repeat or skip rows. Nineteen bounded-ingestion tests passed using a
+  unique PostgreSQL test database; source reads used SQLite and ClickHouse was
+  mocked. Live large-table validation remains outstanding.
+- An isolated Kafka-unavailable probe loaded five rows in bounded batches of
+  two, two and one into ClickHouse, with two keyset continuations and no
+  reachable Kafka broker. It invoked the task locally with a SQLite source and
+  mocked continuation dispatch, not a real Celery worker or production source.
+- A partial CDC partition-offset guard was added and verified against a
+  disposable Kafka partition increase; it is not a complete partition-history
+  fence. The grouped CDC and batch-loading regression passed 73 tests with one
+  opt-in Redis test skipped. The CDC worker was stopped without being
+  restarted for this change. See the [CDC handoff](./CDC_TO_BATCH_HANDOFF.md).
+- CDC ingestion and rebuild consumers now reject expired Kafka positions and
+  missing positions when topic beginnings have expired, including expired
+  rebuild publication checkpoints. The grouped CDC regression completed 79
+  tests with one opt-in Redis test skipped; an isolated Debezium/Kafka probe
+  passed. CDC workers were stopped for shutdown and will load this change when
+  restarted; the MongoDB and CDC-to-batch safety gates remain closed. Details and
+  limitations are in the [CDC handoff](./CDC_TO_BATCH_HANDOFF.md).
+- A follow-up permission/navigation pass aligned Control Plane history and CDC
+  links with their view permissions, hid inaccessible dashboard links, routed
+  restricted users to their profile after login, and corrected source status
+  and sync-action visibility. A focused batch covering accounts, both planes,
+  dashboard scoping and navigation passed 105 tests; this was not
+  an exhaustive screen or security audit. The `view_schedules`,
+  `manage_schedules` and `run_schedules` permission codes are seeded but have
+  no runtime checks; review their intended behavior before relying on them.
+- Work is uncommitted, including new files and staged Operations log templates.
+  Review the worktree without discarding changes. Development migrations are
+  applied through Control Plane `0061`, Operations `0013`, and Reports `0016`.
+  Workers were restarted after the permission changes. Check actual migration
+  and service state after restart; do not rewrite already-applied migrations.
+- Both planes now use database-backed permission profiles. `keith` has all
+  current permissions and Control Plane Admin access to all current sources.
+  Eleven unlinked Django accounts, eight direct source grants and legacy role
+  storage were removed with the user's approval, including the affected legacy
+  history and account attribution. Current reusable profiles remain.
+  The latest targeted authorization and migration regression run passed 151
+  tests; a broader earlier batch passed 406. The full suite was not run.
+- Next: review the uncommitted changes and consider squashing migrations only
+  after the current rollout stabilizes. Test both a fresh database and upgrades
+  from existing migration states; do not delete applied migrations prematurely.
+  Operations revocation uses cooperative checkpoints and cannot recall an
+  in-flight ClickHouse or Ollama request. Production HTTPS proxy configuration
+  remains a deployment task; see [Operations access](./operations_plane/ACCESS.md).
 - A grouped CDC suite passed 109 tests with two SQLite row-locking tests
   skipped, including a real Redis lock check. A later focused batch of 40
   passed with both Redis serialization configurations. Continue batching
@@ -37,11 +91,9 @@ The unchecked items below are proposals, not implemented capabilities. Existing 
   are queried only after Search is submitted. The DLQ tracks supported report
   and data-source retries, with legacy and uncertain-state limitations described
   in the README. Email Audit's legacy re-queue action does not resend email.
-- As of the November 23 checkpoint, Control Plane migrations through `0056`, Reports through `0016`, and
-  Operations through `0010` are applied to the development database. The
-  relevant idle UX, warm and periodic workers were restarted and responded.
-  Recent focused suites passed 133 tests, including 17 PostgreSQL artifact and
-  delivery tests; this is not a full-project regression run.
+- At the November 23 checkpoint, migrations through Control Plane `0056`,
+  Reports `0016`, and Operations `0010` had been applied, and focused suites
+  passed 133 tests. The newer migration state is recorded above.
 - The running Collector's supervisor, source policy and mounted configuration
   match the current source files. This is a file comparison, not confirmation
   of source coverage or end-to-end log delivery.
@@ -355,7 +407,7 @@ The unchecked items below are proposals, not implemented capabilities. Existing 
 
 ## Phase 5: User Management & Source Access Control
 - [x] **Built-in Auth Integration:** Use Django's standard `auth.User` model with profile and password management views.
-- [x] **User-Source Access Configuration:** Configure source access assignments and roles through `UserSourceAccess`.
+- [x] **User-Source Access Configuration:** Configure source access roles through shared Control Plane profiles.
 - [ ] **Collaborative Workspaces:** Add workspace and membership models for sharing data sources, pipelines, and connections across users.
 - [ ] **Permission Enforcement:** Apply source-access and workspace authorization consistently across report, pipeline, and data-management views.
 - [ ] **Tenant Row-Level Security:** Add and enforce company/tenant-scoped row filtering; `company_id` query injection is not currently implemented.
@@ -467,7 +519,7 @@ The unchecked items below are proposals, not implemented capabilities. Existing 
   - [ ] Review and test log redaction for credentials, personal data and other sensitive content; restrict access and protect transport and storage. Use least-privilege collector and reader identities, and evaluate the security implications of any Docker or host-log access.
   - [x] Implement separate Operations account records and login for support/admin roles. Each app-facing Operations username maps to a distinct UUID-named Django auth `User`; Operations identity does not depend on Control Plane names or Django staff/superuser flags.
   - [x] Implement host-only session-cookie support and optional host routing for the separate app domains. Verify the deployment-specific subdomain and proxy configuration before enabling both realms on separate hosts.
-  - [x] Define the Control Plane account and shared access-profile model. New `ControlPlaneUser` accounts use app-scoped usernames mapped one-to-one to UUID-named Django auth users. Reusable `ControlPlaneProfile` permissions are shared through explicit memberships and source-scoped roles. Existing Django accounts and their direct `UserSourceAccess` grants remain intact; profile grants combine with direct grants, with the most permissive role taking effect. Keep Control Plane memberships separate from Operations users and authorization.
+  - [x] Define the Control Plane account and shared access-profile model. New `ControlPlaneUser` accounts use app-scoped usernames mapped one-to-one to UUID-named Django auth users. Reusable `ControlPlaneProfile` permissions are shared through explicit memberships and source-scoped roles. Legacy direct source grants have been removed; the most permissive role across active profiles takes effect. Keep Control Plane memberships separate from Operations users and authorization.
   - [x] Establish `operations_plane` as a distinct app presented as the **Operations Plane** at `/operations/`, separate from Django admin and supporting admin and support roles.
   - [x] Implement the bounded recent-24-hour search UI, filters, unavailable state, task-ID timeline drill-down, async historical-search workflow and explicit AI-analysis workflow. Search has been verified against the synthetic OpenTelemetry event; broad live source delivery remains unverified.
   - [ ] Link matching log entries to authoritative job, DLQ and audit records where correlation data permits, and provide an independent collector/ClickHouse health signal.
@@ -519,13 +571,12 @@ depend on Django's staff/superuser flags. The initial console is read-only;
 administrative configuration and later actions need explicit permissions,
 confirmations and an audit trail.
 
-The existing `UserSourceAccess` relationship continues to grant source access
-directly to legacy Django users. New Control Plane accounts are separate
-`ControlPlaneUser` records mapped one-to-one to UUID-named Django auth users.
+Control Plane accounts are separate `ControlPlaneUser` records mapped
+one-to-one to Django auth users.
 Reusable `ControlPlaneProfile` records hold source-scoped roles, and
 `ControlPlaneProfileMembership` allows multiple Control Plane users to share
-those permissions. Direct and profile grants are combined, with the most
-permissive applicable role effective. Do not use profile membership to link
+those permissions. The most permissive applicable role across active profiles
+is effective. Do not use profile membership to link
 Control Plane and Operations identities, and do not grant Operations users
 source-data access merely by letting them inspect logs.
 

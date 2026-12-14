@@ -1,7 +1,7 @@
 import json
 import logging
 from django.contrib import messages
-from django.contrib.auth.decorators import login_required, user_passes_test
+from django.contrib.auth.decorators import login_required
 from django.shortcuts import render, get_object_or_404, redirect
 from django.utils.dateparse import parse_datetime
 from django.core.paginator import Paginator
@@ -9,8 +9,12 @@ from django.db.models import Case, CharField, F, Q, Value, When
 from django.http import Http404, HttpResponseBadRequest, JsonResponse
 from django.views.decorators.http import require_POST
 from kombu.exceptions import OperationalError
+from control_plane.access import (
+    has_profile_permission, profile_permission_required, source_role_required,
+)
 from control_plane.models import (
     CdcExecutionFailure,
+    Role,
     SourceProfile, 
     SyncStatus,
     UserWidgetPreference
@@ -24,16 +28,12 @@ from reports.models import (
     ReportFileDelivery,
 )
 from reports.progress import REPORT_RUNNING_STEPS
+from reports.access import filter_authorized_executions, profile_source_grants
 from reports.tasks import reconcile_report_artifact_task
-from control_plane.access import authorized_source_ids
 from control_plane.models import DeadLetterTask
 from control_plane.views.dlq import load_dlq_entries
 
 logger = logging.getLogger(__name__)
-
-
-def is_admin(user):
-    return user.is_staff or user.is_superuser
 
 
 def _active_pipeline_executions(redis_client):
@@ -52,6 +52,7 @@ def _active_pipeline_executions(redis_client):
             "current_table": data.get("current_table", "Processing..."),
             "name": data.get("source_name", "Running Pipeline"),
             "db_type": data.get("db_type", "ETL"),
+            "source_id": data.get("source_id"),
             "started_at": started_at,
         })
     executions.sort(
@@ -64,51 +65,75 @@ def _active_pipeline_executions(redis_client):
     return executions
 
 
-def _active_report_generations():
-    return (
-        ReportExecution.objects.filter(status="running")
-        .select_related("report")
-        .order_by(F("created_at").desc(nulls_last=True), "-pk")
+def _visible_report_executions(user, executions):
+    if has_profile_permission(user, "view_all_reports"):
+        return executions
+    return filter_authorized_executions(
+        executions, getattr(user, "control_plane_account", None),
     )
 
 
+def _visible_pipeline_executions(user, executions):
+    if has_profile_permission(user, "view_all_pipeline_runs"):
+        return executions
+    account = getattr(user, "control_plane_account", None)
+    if not account or not account.is_active or account.archived_at or not user.is_active:
+        return []
+    source_ids = {str(pk) for pk in profile_source_grants(account).values_list("source_id", flat=True)}
+    return [execution for execution in executions if execution["source_id"] in source_ids]
+
+
+def _active_report_generations(user):
+    return _visible_report_executions(
+        user,
+        ReportExecution.objects.filter(status="running").select_related("report"),
+    ).order_by(F("created_at").desc(nulls_last=True), "-pk")
+
+
 @login_required
+@profile_permission_required("view_dashboard")
 def dashboard_view(request):
     prefs, _ = UserWidgetPreference.objects.get_or_create(user=request.user)
-    total_sources = SourceProfile.objects.count()
-    source_ids = authorized_source_ids(request.user)
+    account = getattr(request.user, "control_plane_account", None)
+    source_ids = (
+        list(profile_source_grants(account).values_list("source_id", flat=True).distinct())
+        if account and account.is_active and not account.archived_at and request.user.is_active
+        else []
+    )
+    can_view_all_pipelines = has_profile_permission(request.user, "view_all_pipeline_runs")
+    can_view_dlq = has_profile_permission(request.user, "view_dlq")
+    can_view_cdc = has_profile_permission(request.user, "view_cdc")
+    can_view_email_audit = has_profile_permission(request.user, "view_email_audit")
+    can_view_file_deliveries = has_profile_permission(request.user, "view_file_deliveries")
+    total_sources = SourceProfile.objects.count() if can_view_all_pipelines else len(source_ids)
     user_access_count = len(source_ids)
     
     # Pipelines: Scan Redis DB for active running tasks
     r = get_redis_client()
-    active_running_sources = _active_pipeline_executions(r)
+    active_running_sources = _visible_pipeline_executions(request.user, _active_pipeline_executions(r))
 
     recent_jobs = SourceProfile.objects.exclude(last_sync_status=SyncStatus.RUNNING)
-    if not is_admin(request.user):
+    if not can_view_all_pipelines:
         recent_jobs = recent_jobs.filter(pk__in=source_ids)
     recent_jobs = recent_jobs.order_by('-updated_at')[:5]
 
     # Active Report Generations
-    active_running_reports = _active_report_generations()[:5]
+    active_running_reports = _active_report_generations(request.user)[:5]
 
     # Dead Letter Queue Tasks & Count
-    dlq_tasks = load_dlq_entries()
+    dlq_tasks = load_dlq_entries() if can_view_dlq else []
     dlq_tasks = [
         task for task in dlq_tasks if task["status"] in (
             DeadLetterTask.Status.FAILED, DeadLetterTask.Status.FAILED_AGAIN, DeadLetterTask.Status.UNCERTAIN,
         )
     ]
-    if not is_admin(request.user):
-        dlq_tasks = [
-            {**task, "error_message": "Details available to administrators."}
-            for task in dlq_tasks
-        ]
-
     context = {
         'stats': {
             'total_connections': total_sources,
             'active_pipelines': len(active_running_sources),
-            'reports_generated': ReportExecution.objects.filter(status='completed').count(),
+            'reports_generated': _visible_report_executions(
+                request.user, ReportExecution.objects.filter(status='completed'),
+            ).count(),
             'dlq_count': len(dlq_tasks),
         },
         'total_sources': total_sources,
@@ -117,41 +142,48 @@ def dashboard_view(request):
         'active_running_reports': active_running_reports,
         'recent_jobs': recent_jobs,
         'widget_prefs': prefs,
+        'can_view_dlq': can_view_dlq,
+        'can_view_cdc': can_view_cdc,
+        'can_view_email_audit': can_view_email_audit,
+        'can_view_file_deliveries': can_view_file_deliveries,
         'dlq_count': len(dlq_tasks),
         'dlq_tasks': dlq_tasks[:5],  # Pass recent failed tasks to the dashboard widget
         'cdc_failures': (
-            CdcExecutionFailure.objects.select_related("source").order_by("-failed_at", "-pk")[:5]
-            if is_admin(request.user) else []
+            CdcExecutionFailure.objects.filter(source_id__in=source_ids)
+            .select_related("source").order_by("-failed_at", "-pk")[:5]
+            if can_view_cdc else []
         ),
         'recent_email_audits': (
             EmailAuditLog.objects.select_related("report").order_by("-created_at", "-pk")[:5]
-            if request.user.is_active and request.user.is_staff else []
+            if can_view_email_audit else []
         ),
         'recent_file_deliveries': (
             ReportFileDelivery.objects.select_related(
                 "report", "execution__report", "destination"
             ).order_by("-created_at", "-pk")[:5]
-            if request.user.is_active and request.user.is_staff else []
+            if can_view_file_deliveries else []
         ),
     }
     return render(request, 'control_plane/dashboard.html', context)
 
 
 @login_required
+@profile_permission_required("view_dashboard")
 def active_pipelines_fragment(request):
     """HTMX polling fragment for active pipelines widget."""
     r = get_redis_client()
-    active_running_sources = _active_pipeline_executions(r)
+    active_running_sources = _visible_pipeline_executions(request.user, _active_pipeline_executions(r))
     context = {"active_running_sources": active_running_sources[:5]}
     # Updated path to match your dashboard/components/ structure
     return render(request, 'control_plane/dashboard/components/active_pipelines.html', context)
 
 
 @login_required
+@profile_permission_required("view_dashboard")
 def active_pipeline_executions_view(request):
     search_query = request.GET.get("q", "").strip()
     step_filter = request.GET.get("step", "")
-    executions = _active_pipeline_executions(get_redis_client())
+    executions = _visible_pipeline_executions(request.user, _active_pipeline_executions(get_redis_client()))
     if step_filter:
         executions = [
             execution for execution in executions
@@ -180,22 +212,24 @@ def active_pipeline_executions_view(request):
 
 
 @login_required
+@profile_permission_required("view_dashboard")
 def active_reports_fragment(request):
     """HTMX polling fragment for active reports widget."""
-    active_running_reports = _active_report_generations()[:5]
+    active_running_reports = _active_report_generations(request.user)[:5]
     context = {"active_running_reports": active_running_reports}
     # Updated path to match your dashboard/components/ structure
     return render(request, 'control_plane/dashboard/components/active_reports.html', context)
 
 
 @login_required
+@profile_permission_required("view_dashboard")
 def active_report_generations_view(request):
     search_query = request.GET.get("q", "").strip()
     step_filter = request.GET.get("step", "")
     step_values = {key: value for key, _, value in REPORT_RUNNING_STEPS}
     if step_filter and step_filter not in step_values and step_filter != "unknown":
         return HttpResponseBadRequest("Invalid report progress step.")
-    reports = _active_report_generations().annotate(
+    reports = _active_report_generations(request.user).annotate(
         step_label=Case(
             *(When(progress_percentage=value, then=Value(label))
               for _, label, value in REPORT_RUNNING_STEPS),
@@ -221,7 +255,9 @@ def active_report_generations_view(request):
 
 
 @login_required
-@user_passes_test(is_admin)
+@profile_permission_required("manage_sources")
+@source_role_required(Role.ADMIN, kwarg="source_pk")
+@require_POST
 def cancel_pipeline_view(request, source_pk):
     if request.method == 'POST':
         source = get_object_or_404(SourceProfile, pk=source_pk)
@@ -232,12 +268,17 @@ def cancel_pipeline_view(request, source_pk):
 
 
 @login_required
-@user_passes_test(is_admin)
+@profile_permission_required("view_dashboard")
 def pipeline_history_view(request):
     query = request.GET.get('q', '')
     status_filter = request.GET.get('status', '')
     
     sources = SourceProfile.objects.all().order_by('-updated_at')
+    if not has_profile_permission(request.user, "view_all_pipeline_runs"):
+        account = getattr(request.user, "control_plane_account", None)
+        sources = sources.filter(
+            pk__in=profile_source_grants(account).values("source_id")
+        ) if account else sources.none()
     
     if query:
         sources = sources.filter(Q(name__icontains=query) | Q(db_type__icontains=query))
@@ -264,12 +305,16 @@ def pipeline_history_view(request):
 
 
 @login_required
-@user_passes_test(is_admin)
+@profile_permission_required("view_cdc")
 def cdc_failure_history_view(request):
     query = request.GET.get("q", "").strip()
     failures = CdcExecutionFailure.objects.select_related("source").order_by(
         "-failed_at", "-pk"
     )
+    account = getattr(request.user, "control_plane_account", None)
+    failures = failures.filter(
+        source_id__in=profile_source_grants(account).values("source_id")
+    ) if account else failures.none()
     if query:
         failures = failures.filter(
             Q(source__name__icontains=query)
@@ -285,10 +330,13 @@ def cdc_failure_history_view(request):
 
 
 @login_required
-@user_passes_test(is_admin)
+@profile_permission_required("cancel_report_runs")
+@require_POST
 def cancel_report_view(request, report_pk):
     if request.method == 'POST':
-        report_job = get_object_or_404(ReportExecution, pk=report_pk)
+        report_job = get_object_or_404(
+            _visible_report_executions(request.user, ReportExecution.objects.all()), pk=report_pk,
+        )
         report_job.is_cancelled = True
         report_job.status = 'CANCELLED'
         report_job.save(update_fields=['is_cancelled', 'status'])
@@ -296,12 +344,14 @@ def cancel_report_view(request, report_pk):
 
 
 @login_required
-@user_passes_test(is_admin)
+@profile_permission_required("view_dashboard")
 def report_history_view(request):
     query = request.GET.get('q', '')
     status_filter = request.GET.get('status', '')
     
-    executions = ReportExecution.objects.select_related('report').all().order_by('-created_at')
+    executions = _visible_report_executions(
+        request.user, ReportExecution.objects.select_related('report'),
+    ).order_by('-created_at')
     
     if query:
         executions = executions.filter(report__name__icontains=query)
@@ -334,6 +384,7 @@ def report_history_view(request):
         'query': query,
         'search_query': query,
         'status_filter': status_filter,
+        'can_reconcile_report_artifacts': has_profile_permission(request.user, "reconcile_report_artifacts"),
         'filter_options': [
             {'value': 'completed', 'label': 'Completed'},
             {'value': 'running', 'label': 'Running'},
@@ -345,10 +396,12 @@ def report_history_view(request):
 
 
 @login_required
-@user_passes_test(is_admin)
+@profile_permission_required("reconcile_report_artifacts")
 @require_POST
 def reconcile_report_artifact_view(request, report_pk, attempt_pk):
-    execution = get_object_or_404(ReportExecution, pk=report_pk)
+    execution = get_object_or_404(
+        _visible_report_executions(request.user, ReportExecution.objects.all()), pk=report_pk,
+    )
     attempt = execution.current_artifact_attempt
     if (
         attempt is None
@@ -373,16 +426,19 @@ def reconcile_report_artifact_view(request, report_pk, attempt_pk):
 
 
 @login_required
-@user_passes_test(is_admin)
+@profile_permission_required("view_dashboard")
 def download_report_view(request, report_pk):
-    execution = get_object_or_404(ReportExecution, pk=report_pk, status='completed')
+    execution = get_object_or_404(
+        _visible_report_executions(request.user, ReportExecution.objects.all()),
+        pk=report_pk, status='completed',
+    )
     if not execution.file_path:
         raise Http404("Report file not found.")
     return redirect('reports:report_download', execution_pk=execution.pk)
 
 
 @login_required
-@user_passes_test(is_admin)
+@profile_permission_required("view_dashboard")
 def update_widget_preferences(request):
     if request.method == 'POST':
         try:
@@ -397,10 +453,14 @@ def update_widget_preferences(request):
             )
             if widget_key not in allowed_widgets or not isinstance(is_visible, bool):
                 return JsonResponse({'status': 'error', 'message': 'Invalid widget or visibility.'}, status=400)
-            if widget_key == 'file_deliveries' and not (
-                request.user.is_active and request.user.is_staff
-            ):
-                return JsonResponse({'status': 'error', 'message': 'Staff access required.'}, status=403)
+            required_permission = {
+                'dlq': 'view_dlq',
+                'cdc_failures': 'view_cdc',
+                'email_audit': 'view_email_audit',
+                'file_deliveries': 'view_file_deliveries',
+            }.get(widget_key)
+            if required_permission and not has_profile_permission(request.user, required_permission):
+                return JsonResponse({'status': 'error', 'message': 'Permission required.'}, status=403)
             prefs, _ = UserWidgetPreference.objects.get_or_create(user=request.user)
 
             if widget_key == 'stats':

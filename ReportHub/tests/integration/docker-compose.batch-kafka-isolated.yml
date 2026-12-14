@@ -1,0 +1,82 @@
+services:
+  postgres:
+    image: postgres:15-alpine
+    environment:
+      POSTGRES_DB: ${BATCH_PROBE_POSTGRES_DB:?Required isolated database name}
+      POSTGRES_USER: ${BATCH_PROBE_POSTGRES_USER:?Required isolated database user}
+      POSTGRES_PASSWORD: ${BATCH_PROBE_POSTGRES_PASSWORD:?Required isolated database password}
+    tmpfs:
+      - /var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "${BATCH_PROBE_POSTGRES_USER}", "-d", "${BATCH_PROBE_POSTGRES_DB}"]
+      interval: 2s
+      timeout: 5s
+      retries: 60
+
+  redis:
+    image: redis:7-alpine
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  clickhouse:
+    image: clickhouse/clickhouse-server:latest
+    environment:
+      CLICKHOUSE_USER: batch_probe
+      CLICKHOUSE_PASSWORD: ${BATCH_PROBE_CLICKHOUSE_PASSWORD:?Required isolated ClickHouse password}
+      CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT: "1"
+    command:
+      - --
+      - --max_server_memory_usage=536870912
+      - --background_schedule_pool_size=16
+    tmpfs:
+      - /var/lib/clickhouse
+      - /var/log/clickhouse-server
+    healthcheck:
+      test: ["CMD", "wget", "--quiet", "--spider", "http://clickhouse:8123/ping"]
+      interval: 2s
+      timeout: 5s
+      retries: 60
+
+  probe:
+    image: ${REPORTHUB_BATCH_PROBE_APP_IMAGE:?Required already-cached ReportHub app image}
+    entrypoint: ["python", "tests/integration/batch_kafka_isolation_probe.py"]
+    working_dir: /app
+    environment:
+      PYTHONDONTWRITEBYTECODE: "1"
+      PYTHONPATH: /app
+      DJANGO_SETTINGS_MODULE: config.settings
+      SECRET_KEY: batch-kafka-isolation-probe-only
+      FIELD_ENCRYPTION_KEY: ${BATCH_PROBE_FIELD_ENCRYPTION_KEY:?Required isolated field-encryption key}
+      POSTGRES_DB: ${BATCH_PROBE_POSTGRES_DB:?Required isolated database name}
+      POSTGRES_USER: ${BATCH_PROBE_POSTGRES_USER:?Required isolated database user}
+      POSTGRES_PASSWORD: ${BATCH_PROBE_POSTGRES_PASSWORD:?Required isolated database password}
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: "5432"
+      REDIS_URL: redis://redis:6379/0
+      REDIS_CACHE_URL: redis://redis:6379/1
+      CLICKHOUSE_HOST: clickhouse
+      CLICKHOUSE_PORT: "8123"
+      CLICKHOUSE_USER: batch_probe
+      CLICKHOUSE_PASSWORD: ${BATCH_PROBE_CLICKHOUSE_PASSWORD:?Required isolated ClickHouse password}
+      KAFKA_BOOTSTRAP_SERVERS: 127.0.0.1:19092
+      KAFKA_CONNECT_BOOTSTRAP_SERVERS: 127.0.0.1:19092
+      KAFKA_CONNECT_URL: http://127.0.0.1:18083
+    volumes:
+      - ../..:/app:ro
+      - /dev/null:/app/.env:ro
+    tmpfs:
+      - /app/logs
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      clickhouse:
+        condition: service_healthy
+
+networks:
+  default:
+    internal: true

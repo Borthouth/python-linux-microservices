@@ -1,0 +1,28 @@
+<div data-log-store-status class="min-w-64 rounded-2xl border border-slate-800 bg-slate-900/60 px-5 py-4">
+    <p class="text-[11px] font-semibold uppercase tracking-wider text-slate-500">Log store</p>
+    <p class="mt-2 flex items-center gap-2 text-sm font-semibold">
+        {% if live %}
+            <span data-log-store-indicator class="h-2 w-2 shrink-0 rounded-full bg-slate-400"></span>
+            <span data-log-store-state class="text-slate-300" role="status">Checking connection</span>
+        {% elif store_available %}
+            <span data-log-store-indicator class="h-2 w-2 shrink-0 rounded-full bg-emerald-400"></span>
+            <span data-log-store-state class="text-emerald-300" role="status">Connected</span>
+        {% else %}
+            <span data-log-store-indicator class="h-2 w-2 shrink-0 rounded-full bg-rose-400"></span>
+            <span data-log-store-state class="text-rose-300" role="status">Unavailable</span>
+        {% endif %}
+    </p>
+    <p data-log-store-latest class="mt-1 text-xs text-slate-500">
+        {% if live %}
+            Waiting for the first successful query.
+        {% elif store_available %}
+            {% if latest_ingestion %}
+                Latest event {{ latest_ingestion|date:"M j, Y H:i:s T" }}
+            {% else %}
+                Waiting for the first event
+            {% endif %}
+        {% else %}
+            Check the collector, ClickHouse, and log table setup.
+        {% endif %}
+    </p>
+</div>

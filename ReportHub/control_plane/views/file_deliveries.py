@@ -2,7 +2,8 @@ import logging
 from uuid import UUID
 
 from django.contrib import messages
-from django.contrib.auth.decorators import login_required, user_passes_test
+from django.contrib.auth.decorators import login_required
+from control_plane.access import profile_permission_required
 from django.core.paginator import Paginator
 from django.db.models import Q
 from django.shortcuts import get_object_or_404, redirect, render
@@ -15,12 +16,8 @@ from reports.models import ReportFileDelivery
 logger = logging.getLogger(__name__)
 
 
-def is_admin(user):
-    return user.is_staff or user.is_superuser
-
-
 @login_required
-@user_passes_test(is_admin)
+@profile_permission_required("view_file_deliveries")
 def file_delivery_audit_view(request):
     status_filter = request.GET.get("status", "")
     search_query = request.GET.get("q", "").strip()
@@ -58,7 +55,7 @@ def file_delivery_audit_view(request):
 
 
 @login_required
-@user_passes_test(is_admin)
+@profile_permission_required("retry_file_delivery")
 @require_POST
 def file_delivery_resend_view(request, delivery_id):
     delivery = get_object_or_404(ReportFileDelivery, pk=delivery_id)

@@ -32,11 +32,6 @@ class ControlPlaneUserForm(forms.Form):
         widget=forms.PasswordInput,
         help_text="Required when creating an account; leave blank to keep the current password.",
     )
-    is_staff = forms.BooleanField(
-        required=False,
-        label="System administrator",
-        help_text="Grants global Control Plane administration privileges.",
-    )
     is_active = forms.BooleanField(required=False, initial=True)
     profiles = forms.ModelMultipleChoiceField(
         queryset=ControlPlaneProfile.objects.all(),
@@ -54,7 +49,6 @@ class ControlPlaneUserForm(forms.Form):
                 "email": account.email,
                 "first_name": account.first_name,
                 "last_name": account.last_name,
-                "is_staff": account.auth_user.is_staff,
                 "is_active": account.is_active,
                 "profiles": account.profiles.all(),
             })
@@ -104,7 +98,6 @@ class ControlPlaneUserForm(forms.Form):
         auth_user.email = self.cleaned_data["email"].strip()
         auth_user.first_name = self.cleaned_data["first_name"].strip()
         auth_user.last_name = self.cleaned_data["last_name"].strip()
-        auth_user.is_staff = self.cleaned_data["is_staff"]
         auth_user.is_active = self.cleaned_data["is_active"]
         auth_user.is_superuser = False if self.account is None else auth_user.is_superuser
         if self.cleaned_data["password"]:
@@ -149,9 +142,9 @@ class ControlPlaneProfileForm(forms.ModelForm):
         required=False,
         widget=forms.CheckboxSelectMultiple,
         help_text=(
-            "Grants combine across active profiles. These permissions prepare future "
-            "announcement workflows; they do not grant source access or system "
-            "administration. Publishing across planes also requires Publish announcements."
+            "Grants combine across active profiles. Feature permissions do not grant "
+            "source access. Announcement workflows are not "
+            "implemented yet; publishing across planes also requires Publish announcements."
         ),
     )
 

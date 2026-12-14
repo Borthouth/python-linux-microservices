@@ -11,10 +11,12 @@ from django.test import Client, SimpleTestCase, TestCase, override_settings
 from django.urls import reverse
 from django.utils import timezone
 
+from control_plane.models import ControlPlaneUser
 from operations_plane.log_store import _where
 from operations_plane.models import (
     OperationsLogAnalysis,
     OperationsLogSearch,
+    OperationsProfile,
     OperationsUser,
     OperationsWidgetPreference,
 )
@@ -68,6 +70,11 @@ class OperationsAuthenticationTests(TestCase):
             username='keith',
             password='ControlPlane-password-92!',
         )
+        ControlPlaneUser.objects.create(
+            auth_user=self.control_plane_user,
+            username='keith',
+            email='keith@example.test',
+        )
         self.operations_auth_user = user_model.objects.create_user(
             username=str(uuid4()),
             password='Operations-password-92!',
@@ -77,7 +84,7 @@ class OperationsAuthenticationTests(TestCase):
         self.operations_user = OperationsUser.objects.create(
             auth_user=self.operations_auth_user,
             username='keith',
-            role=OperationsUser.Role.SUPPORT,
+            profile=OperationsProfile.objects.get(name='Support Staff'),
         )
 
     def test_operations_login_is_separate_from_control_plane_username(self):
@@ -179,8 +186,8 @@ class OperationsAuthenticationTests(TestCase):
         )
 
     def test_operations_user_history_is_stored_in_its_own_model_history(self):
-        self.operations_user.role = OperationsUser.Role.ADMIN
-        self.operations_user.save(update_fields=['role'])
+        self.operations_user.first_name = 'Updated'
+        self.operations_user.save(update_fields=['first_name'])
 
         history_model = OperationsUser.history.model
         self.assertEqual(history_model._meta.app_label, 'operations_plane')
@@ -191,7 +198,7 @@ class OperationsAuthenticationTests(TestCase):
         self.assertTrue(
             history_model.objects.filter(
                 id=self.operations_user.pk,
-                role=OperationsUser.Role.ADMIN,
+                first_name='Updated',
             ).exists()
         )
 
@@ -257,17 +264,26 @@ class OperationsAuthenticationTests(TestCase):
             'keith-admin',
             '--email',
             'ops@example.test',
-            '--role',
-            OperationsUser.Role.ADMIN,
+            '--profile',
+            'Operations Admin',
         )
 
         account = OperationsUser.objects.get(username='keith-admin')
-        self.assertEqual(account.role, OperationsUser.Role.ADMIN)
+        self.assertEqual(account.profile.name, 'Operations Admin')
         self.assertEqual(account.email, 'ops@example.test')
         UUID(account.auth_user.username)
         self.assertFalse(account.auth_user.is_staff)
         self.assertFalse(account.auth_user.is_superuser)
         self.assertTrue(account.auth_user.check_password('Strong-admin-pass-92!'))
+
+    @patch('operations_plane.management.commands.create_operations_user.getpass')
+    def test_provision_command_accepts_a_custom_profile(self, getpass):
+        profile = OperationsProfile.objects.create(name='Custom operators')
+        getpass.side_effect = ['Strong-custom-pass-92!', 'Strong-custom-pass-92!']
+
+        call_command('create_operations_user', '--username', 'custom-user', '--profile', profile.name)
+
+        self.assertEqual(OperationsUser.objects.get(username='custom-user').profile, profile)
 
     def test_login_session_cookie_is_host_only(self):
         control_client = Client()
@@ -277,6 +293,7 @@ class OperationsAuthenticationTests(TestCase):
             HTTP_HOST='control.example.test',
         )
         self.assertEqual(control_response.status_code, 302)
+        self.assertIn('_auth_user_id', control_client.session)
 
         operations_client = Client()
         operations_response = operations_client.post(
@@ -285,6 +302,7 @@ class OperationsAuthenticationTests(TestCase):
             HTTP_HOST='operations.example.test',
         )
         self.assertEqual(operations_response.status_code, 302)
+        self.assertIn('_auth_user_id', operations_client.session)
         self.assertEqual(
             control_response.cookies[settings.SESSION_COOKIE_NAME]['domain'],
             '',
@@ -318,7 +336,7 @@ class OperationsLogViewTests(TestCase):
         self.operations_user = OperationsUser.objects.create(
             auth_user=self.auth_user,
             username='log-support',
-            role=OperationsUser.Role.SUPPORT,
+            profile=OperationsProfile.objects.get(name='Support Staff'),
         )
         self.client.force_login(self.auth_user)
 
@@ -403,7 +421,7 @@ class OperationsLogViewTests(TestCase):
         OperationsUser.objects.create(
             auth_user=other_auth_user,
             username='other-support',
-            role=OperationsUser.Role.SUPPORT,
+            profile=OperationsProfile.objects.get(name='Support Staff'),
         )
         self.client.force_login(other_auth_user)
         response = self.client.get(

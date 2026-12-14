@@ -24,7 +24,7 @@
     <div class="mt-4 border border-rose-500/30 rounded-lg p-4 text-sm">
         <p class="text-rose-300">Further cleanup for this source is blocked: an external operation may still be in flight. An earlier request may still execute and delete a resource later, including after it has been recreated. This override does not stop or prove termination of that request.</p>
         <p class="text-xs text-slate-400 mt-2">Investigate and isolate the old worker and request path before deciding. A fresh inventory is still required, but is not proof of safety.</p>
-        {% if cleanup.status == "FAILED" %}
+        {% if cleanup.status == "FAILED" and can_manage_cleanup and 'manage_cdc_cleanup' in control_permissions %}
         <form method="post" action="{% url 'control_plane:cdc_cleanup_override' cleanup.pk %}" class="mt-3 space-y-3">
             {% csrf_token %}
             <input type="hidden" name="return_to" value="attempt">
@@ -78,7 +78,7 @@
                 </tbody>
             </table>
         </div>
-        {% if cleanup.status == "AWAITING_CONFIRMATION" %}
+        {% if cleanup.status == "AWAITING_CONFIRMATION" and can_manage_cleanup and 'manage_cdc_cleanup' in control_permissions %}
         <form method="post" action="{% url 'control_plane:cdc_cleanup_confirm' cleanup.pk %}" class="mt-4 flex flex-wrap items-center gap-3">
             {% csrf_token %}
             <input type="hidden" name="return_to" value="attempt">
@@ -89,7 +89,7 @@
             <button type="submit" class="px-3 py-1.5 rounded-lg border border-rose-500/30 bg-rose-500/10 text-rose-300 hover:bg-rose-500/20 text-xs font-medium">Confirm cleanup</button>
         </form>
         {% endif %}
-        {% if cleanup.status == "RUNNING" or cleanup.status == "SCANNING" %}
+        {% if can_manage_cleanup and 'manage_cdc_cleanup' in control_permissions %}{% if cleanup.status == "RUNNING" or cleanup.status == "SCANNING" %}
         <form method="post" action="{% url 'control_plane:cdc_cleanup_recover' cleanup.pk %}" class="mt-4 flex flex-wrap items-center gap-3">
             {% csrf_token %}
             <input type="hidden" name="return_to" value="attempt">
@@ -99,7 +99,7 @@
             </label>
             <button type="submit" class="px-3 py-1.5 rounded-lg border border-amber-500/30 bg-amber-500/10 text-amber-300 hover:bg-amber-500/20 text-xs font-medium">Mark interrupted</button>
         </form>
-        {% endif %}
+        {% endif %}{% endif %}
     </section>
 </div>
 {% endblock %}

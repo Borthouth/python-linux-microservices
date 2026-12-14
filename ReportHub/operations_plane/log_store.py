@@ -146,6 +146,7 @@ def search_logs(
     after=None,
     limit=MAX_SEARCH_RESULTS,
     query_settings=None,
+    check_authorized=None,
 ):
     where, parameters = _where(filters)
     if before:
@@ -166,6 +167,8 @@ def search_logs(
     client = None
     try:
         client = _client()
+        if check_authorized:
+            check_authorized()
         result = _query(
             client,
             f'''
@@ -319,17 +322,21 @@ def delivery_summary(range_start, range_end):
     ]
 
 
-def analysis_log_data(filters):
+def analysis_log_data(filters, check_authorized=None):
     where, parameters = _where(filters)
     client = None
     try:
         client = _client()
+        if check_authorized:
+            check_authorized()
         total_result = _query(
             client,
             f'SELECT count() FROM {LOGS_TABLE} WHERE {where}',
             parameters,
             ANALYSIS_SETTINGS,
         )
+        if check_authorized:
+            check_authorized()
         breakdown_result = _query(
             client,
             f'''
@@ -343,6 +350,8 @@ def analysis_log_data(filters):
             parameters,
             ANALYSIS_SETTINGS,
         )
+        if check_authorized:
+            check_authorized()
         sample_result = _query(
             client,
             f'''
@@ -370,6 +379,8 @@ def analysis_log_data(filters):
             parameters,
             ANALYSIS_SETTINGS,
         )
+        if check_authorized:
+            check_authorized()
     except (ClickHouseError, OSError, TimeoutError) as exc:
         logger.warning('ClickHouse operational log analysis query failed: %s', type(exc).__name__)
         raise LogStoreUnavailable from exc

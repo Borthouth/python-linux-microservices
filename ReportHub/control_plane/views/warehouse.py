@@ -1,25 +1,25 @@
-from django.contrib.auth.decorators import login_required, user_passes_test
+from django.contrib.auth.decorators import login_required
+from django.core.exceptions import PermissionDenied
 from django.shortcuts import render, get_object_or_404, redirect
 from django.contrib import messages
 from django.core.paginator import Paginator
 from django.db.models import Q
 from control_plane.metadata_guard import SourceMetadataCutoverPending, source_metadata_write_guard
+from control_plane.access import authorized_source_ids, has_profile_permission, profile_permission_required
 from control_plane.models import (
     CdcTableRebuild,
     CdcToBatchTransition,
     DbChoice,
     IngestionMode,
     SourceProfile,
+    Role,
     WarehouseDatasetMapping,
 )
 
-def is_admin(user):
-    return user.is_staff or user.is_superuser
-
 @login_required
-@user_passes_test(is_admin)
+@profile_permission_required("view_warehouse")
 def warehouse_list_view(request):
-    sources = SourceProfile.objects.all().order_by('name')
+    sources = SourceProfile.objects.filter(pk__in=authorized_source_ids(request.user)).order_by('name')
     search_query = request.GET.get('q', '').strip()
     if search_query:
         sources = sources.filter(
@@ -50,16 +50,24 @@ def warehouse_list_view(request):
     })
 
 @login_required
-@user_passes_test(is_admin)
+@profile_permission_required("view_warehouse")
 def warehouse_field_selection_view(request, source_pk):
     """
     Edit page for selecting specific tables and fields for a data source
     using the relational SourceTable and SourceField models.
     """
-    source = get_object_or_404(SourceProfile, pk=source_pk)
+    source = get_object_or_404(
+        SourceProfile, pk=source_pk, pk__in=authorized_source_ids(request.user),
+    )
+    can_manage = (
+        has_profile_permission(request.user, "manage_warehouse")
+        and source.pk in authorized_source_ids(request.user, role=Role.ADMIN)
+    )
     
     # Fetch related tables and prefetch their fields
     if request.method == 'POST':
+        if not can_manage:
+            raise PermissionDenied
         try:
             with source_metadata_write_guard(source.pk):
                 _save_warehouse_field_selection(source, set(request.POST.getlist('selected_fields')))
@@ -116,6 +124,7 @@ def warehouse_field_selection_view(request, source_pk):
         'tables_qs': tables_qs,
         'enabled_set': enabled_set,
         'mapped_field_keys': mapped_field_keys,
+        'can_manage': can_manage,
     }
     return render(request, 'control_plane/warehouse_field_selection.html', context)
 

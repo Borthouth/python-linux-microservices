@@ -1,6 +1,6 @@
 # CDC and CDC-to-batch continuation handoff
 
-Last updated: 2026-12-10
+Last updated: 2026-12-14
 
 ## Goal and current status
 
@@ -33,10 +33,10 @@ end-to-end tests pass; preserve existing batch sources and the mode-change gate.
 Check the worktree and service state before starting.
 
 Stopping checkpoint, December 10: changes are uncommitted, including new
-files; preserve the existing worktree. Migration `0057` has not been applied
-to the development database and existing workers were not restarted for these
-changes. Check service and migration state before any deployment. Group related
-tests into a single run and parallelize independent tasks where practical.
+files; preserve the existing worktree. Migration `0057` is applied to the
+development database, and workers were restarted subsequently. Check service
+and migration state before any deployment. Group related tests into a single
+run and parallelize independent tasks where practical.
 
 Resume with these unresolved safety problems:
 
@@ -50,6 +50,63 @@ Resume with these unresolved safety problems:
    fence, then exercise actual worker recovery, oplog loss, concurrent writes
    and historical rebuilds using disposable services. The passing outage
    probe covers only a single member and writes outside the pause.
+
+December 13 progress: shared active-ingestion and rebuild consumers now check
+all topic assignments and retained offset bounds before warehouse changes.
+Relational CDC previously could reset to the earliest retained offset after a
+gap; rebuilds also now check the saved publication checkpoint against retention,
+even when the rebuild group's committed offset has advanced beyond it. These
+checks apply to the experimental MongoDB consumer too. A grouped PostgreSQL
+test-database run completed 79 tests with one opt-in Redis test skipped. The
+isolated Debezium/Kafka probe also passed, including relational active-consumer
+checks for missing, expired committed and expired initial offsets and a rebuild
+retention gap against a real broker. The expired publication-checkpoint case
+has unit coverage but was not separately exercised against a real broker.
+These checks do not fence retention racing consumption, topic recreation,
+restarted snapshots, old workers or delayed writes; MongoDB CDC and cutover
+remain disabled. The CDC workers were stopped at the user's request; they
+will load the changes when restarted.
+
+December 14 partition-ordering investigation: relational CDC uses the Kafka
+partition-local offset plus one as the ClickHouse row version. The installed
+Kafka client's keyed Murmur2 partitioner remapped sample keys when partition
+count increased from three to four. The actual row decoder assigned version
+101 to an older event at offset 100 and version 1 to a later event at offset 0.
+In an isolated ClickHouse container, `ReplacingMergeTree ... FINAL` returned
+the older row. This demonstrates the failure mechanism, not that any existing
+topic has been resized or is already inconsistent. The bundled broker defaults
+to three partitions, and the shared retention guard does not detect remapping
+or protect recreated topics. A read-only check after restart found 75 topics
+with the `reporthub-source-` prefix, all currently with three partitions; this
+does not establish their history or include all rebuild-generation topics.
+Do not change existing topic partition counts,
+recreate topics in place, or assume a broker-default change repairs them.
+
+Next: design a durable generation/partition-history guard and coordinated
+recovery that covers existing and new topics, partition changes racing active
+consumption, topic recreation and old workers. A current partition count alone
+cannot establish historical stability; forcing one partition on an existing
+topic cannot repair prior versions. Validate a candidate with disposable
+Kafka, real consumers and ClickHouse before claiming the issue is fixed. After
+a stop, verify source-log retention and connector catch-up before relying on
+warehouse freshness.
+
+An incremental consumer guard now rejects a mix of committed and missing
+offsets within the same topic when no rebuild initialization checkpoint is
+provided. This detects some newly added partitions and partially expired group
+offsets before warehouse writes; an entirely new topic can still start from its
+retained beginning. Rebuild-initialization checkpoints continue to supply
+missing offsets. The guard cannot detect a change after validation, an earlier
+change whose offsets are all committed, topic recreation or partitioner/key
+changes. It is not a durable partition-history fence or a recovery procedure.
+The grouped CDC, bounded batch-loading, queue and lock regression passed 73
+tests with one opt-in Redis test skipped. An isolated Kafka/Debezium probe
+also passed after increasing a disposable topic from one to two partitions:
+the relational consumer rejected the partially committed topic before creating
+the warehouse table, and the new partition remained uncommitted. This does not
+prove detection of changes racing validation or already committed changes.
+The CDC worker was stopped for the shutdown checkpoint without being restarted
+for this guard.
 
 Agreed replica-set approach: the customer enters the full MongoDB connection
 string they already use, including `replicaSet` for replica sets. ReportHub must

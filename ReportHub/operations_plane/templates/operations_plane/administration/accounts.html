@@ -1,0 +1,11 @@
+{% extends "operations_plane/base.html" %}
+{% block content %}
+<h1 class="mb-4 text-3xl font-bold">Operations accounts</h1>
+<p class="mb-4 text-sm text-slate-400">Disable accounts to retain their private searches and analyses. Account managers can only assign or edit profiles within their own permissions.</p>
+<a href="{% url 'operations_plane:account_create' %}" class="text-indigo-300">Create account</a>
+<ul class="mt-4 divide-y divide-slate-700">
+{% for account in accounts %}
+<li class="py-3">{% if account.can_manage %}<a class="text-indigo-300" href="{% url 'operations_plane:account_edit' account.pk %}">{{ account.username }}</a>{% else %}{{ account.username }}{% endif %} — {{ account.profile|default:"No profile" }} — {% if account.is_active and account.auth_user.is_active %}Active{% else %}Inactive{% endif %}</li>
+{% empty %}<li>No accounts.</li>{% endfor %}
+</ul>
+{% endblock %}

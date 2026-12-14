@@ -1,0 +1,14 @@
+{% extends "operations_plane/base.html" %}
+{% block title %}Log Analysis | ReportHub Operations Plane{% endblock %}
+{% block content %}
+    <h1 class="text-3xl font-extrabold text-white">Log analysis</h1>
+    <p class="mt-2 text-sm text-slate-400">{{ analysis.range_start|date:"M j, Y H:i T" }} to {{ analysis.range_end|date:"M j, Y H:i T" }}</p>
+    {% if not analysis.search_id %}<p class="mt-2 text-xs text-slate-500">This older analysis predates saved-search linking.</p>{% endif %}
+    <section data-ai-analysis data-status-url="{% url 'operations_plane:log_analysis_status' analysis.pk %}" data-status="{{ analysis.status }}" class="mt-6 rounded-2xl border border-slate-800 bg-slate-900/60 p-6">
+        <p data-ai-feedback class="text-sm text-amber-200" role="status" aria-live="polite"></p>
+        <details data-ai-result-disclosure open>
+            <summary class="cursor-pointer text-sm font-semibold text-indigo-300">AI result &mdash; show / hide</summary>
+            <div data-ai-result>{% include "operations_plane/logs/components/analysis_result.html" %}</div>
+        </details>
+    </section>
+{% endblock %}

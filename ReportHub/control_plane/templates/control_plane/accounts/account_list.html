@@ -7,16 +7,16 @@
     <div class="mb-8 flex flex-wrap items-start justify-between gap-4">
         <div>
             <h1 class="text-3xl font-extrabold tracking-tight text-white mb-2">Control Plane Accounts</h1>
-            <p class="text-slate-400 text-sm">Create app-scoped users and assign reusable profiles for source access and announcement permissions.</p>
+            <p class="text-slate-400 text-sm">Create app-scoped users and assign reusable profiles for source access and permissions.</p>
         </div>
         <div class="flex gap-2">
             <a href="{% url 'control_plane:archived_accounts' %}" class="px-4 py-2.5 bg-slate-800 hover:bg-slate-700 text-slate-300 text-sm font-medium rounded-xl border border-slate-700 transition-all">Archived accounts</a>
-            <a href="{% url 'control_plane:profile_list' %}" class="px-4 py-2.5 bg-slate-800 hover:bg-slate-700 text-slate-300 text-sm font-medium rounded-xl border border-slate-700 transition-all">Manage access profiles</a>
+            {% if 'view_profiles' in control_permissions %}<a href="{% url 'control_plane:profile_list' %}" class="px-4 py-2.5 bg-slate-800 hover:bg-slate-700 text-slate-300 text-sm font-medium rounded-xl border border-slate-700 transition-all">Access profiles</a>{% endif %}
         </div>
     </div>
 
     <div class="grid grid-cols-1 lg:grid-cols-3 gap-8 items-start">
-        <section class="bg-slate-900 border border-slate-800 rounded-2xl p-6">
+        {% if 'manage_accounts' in control_permissions %}<section class="bg-slate-900 border border-slate-800 rounded-2xl p-6">
             <h2 class="text-lg font-bold text-white mb-4">Create account</h2>
             <form method="post" class="space-y-4">
                 {% csrf_token %}
@@ -31,7 +31,7 @@
                 {% for error in form.non_field_errors %}<p class="text-xs text-red-400">{{ error }}</p>{% endfor %}
                 <button type="submit" class="w-full px-6 py-2.5 bg-indigo-600 hover:bg-indigo-500 text-white text-sm font-medium rounded-xl shadow-lg shadow-indigo-600/20 transition-all">Create Control Plane account</button>
             </form>
-        </section>
+        </section>{% endif %}
 
         <div class="lg:col-span-2">
             {% url 'control_plane:account_list' as search_action_url %}
@@ -40,17 +40,20 @@
             <div class="overflow-x-auto">
                 <table class="w-full text-left">
                     <thead class="border-b border-slate-800 text-xs uppercase text-slate-400">
-                        <tr><th class="py-3 px-3">Email</th><th class="py-3 px-3">Profiles</th><th class="py-3 px-3">Status</th><th class="py-3 px-3">Last login</th><th class="py-3 px-3 text-right">Actions</th></tr>
+                        <tr><th class="py-3 px-3">Account</th><th class="py-3 px-3">Profiles</th><th class="py-3 px-3">Status</th><th class="py-3 px-3">Last login</th><th class="py-3 px-3 text-right">Actions</th></tr>
                     </thead>
                     <tbody class="divide-y divide-slate-800/60 text-sm">
                         {% for account in page_obj %}
                         <tr>
-                            <td class="py-3 px-3 text-slate-300">{{ account.email|default:"No email" }}</td>
+                            <td class="py-3 px-3">
+                                <span class="block text-white">{{ account.full_name }}</span>
+                                <span class="block text-xs text-slate-400">{{ account.username }} &middot; {{ account.email|default:"No email" }}</span>
+                            </td>
                             <td class="py-3 px-3 text-slate-300">{{ account.profiles.count }}</td>
                             <td class="py-3 px-3">{% if account.is_active %}<span class="text-emerald-400">Active</span>{% else %}<span class="text-slate-500">Inactive</span>{% endif %}</td>
                             <td class="py-3 px-3 text-slate-400">{{ account.auth_user.last_login|date:"M j, Y H:i"|default:"Never" }}</td>
                             <td class="py-3 px-3 text-right whitespace-nowrap">
-                                <a href="{% url 'control_plane:account_source_access' account.pk %}" class="inline-flex px-3 py-1.5 bg-sky-500/10 hover:bg-sky-500/20 text-sky-400 border border-sky-500/20 rounded-lg text-xs font-medium">Direct access</a>
+                                {% if 'manage_accounts' in control_permissions %}
                                 {% if account.auth_user_id == request.user.pk and account.auth_user.is_active %}
                                 <button type="button" disabled title="You cannot deactivate your own account" class="px-3 py-1.5 bg-slate-800 text-slate-600 border border-slate-700 rounded-lg text-xs font-medium cursor-not-allowed">Deactivate</button>
                                 {% else %}
@@ -69,6 +72,7 @@
                                 </form>
                                 {% endif %}
                                 <a href="{% url 'control_plane:account_edit' account.pk %}" class="inline-flex px-3 py-1.5 bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-medium rounded-lg border border-slate-700 transition-all">Edit</a>
+                                {% endif %}
                             </td>
                         </tr>
                         {% empty %}

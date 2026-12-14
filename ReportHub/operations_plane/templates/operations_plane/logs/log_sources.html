@@ -29,10 +29,10 @@
     </div>
     <p class="mt-6 text-sm leading-6 text-slate-400">Fluent Forward must be enabled for container sources, including ETL. ETL uses structured container output, independently of Django/Celery choices. ClamAV uses daemon/updater journal output, independently of Host/system. Local ETL and ClamAV files are not ingested, avoiding double collection. Choices apply to this Collector, including any remote senders using the same source tags.</p>
     <p class="mt-3 text-sm leading-6 text-slate-400">Applying choices briefly restarts only the Collector. Previously queued events may still arrive. A checkbox enables ingestion, not forwarding: containers using Docker's json-file driver must be separately recreated to send Fluent Forward logs. ClickHouse and Collector self-logs are always excluded from forwarded container input.</p>
-    <button type="submit" class="mt-6 rounded-xl bg-indigo-600 px-5 py-3 text-sm font-bold text-white hover:bg-indigo-500">Save and apply</button>
+    {% if operations_permissions.change_log_sources %}<button type="submit" class="mt-6 rounded-xl bg-indigo-600 px-5 py-3 text-sm font-bold text-white hover:bg-indigo-500">Save and apply</button>{% endif %}
 </form>
 
-<section class="mt-7 rounded-2xl border border-slate-800 bg-slate-900/60 p-6">
+{% if operations_permissions.check_log_delivery %}<section class="mt-7 rounded-2xl border border-slate-800 bg-slate-900/60 p-6">
     <h2 class="text-xl font-bold text-white">Check log delivery</h2>
     <p class="mt-2 max-w-3xl text-sm leading-6 text-slate-400">Run an explicit, read-only check of per-category event counts in ClickHouse. This checks event timestamps, not receipt time, and does not change source choices. Ordinary page visits do not query log events.</p>
     <form method="post" class="mt-5 flex flex-wrap items-end gap-4">
@@ -48,6 +48,7 @@
         <button type="submit" class="rounded-xl bg-indigo-600 px-5 py-3 text-sm font-bold text-white hover:bg-indigo-500">Check delivery now</button>
     </form>
 </section>
+{% endif %}
 
 {% if delivery_check_error %}
 <div class="mt-6 rounded-xl border border-rose-800 bg-rose-950/40 p-5 text-sm text-rose-200" role="alert">{{ delivery_check_error }}</div>

@@ -14,7 +14,9 @@ __pycache__/
 
 # Logs
 *.log
-logs/
+**/logs/**
+!**/logs/**/
+!**/logs/**/*.html
 
 # VS Code
 .vscode/

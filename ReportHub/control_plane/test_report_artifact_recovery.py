@@ -4,7 +4,10 @@ from django.contrib.auth import get_user_model
 from django.test import TestCase
 from django.urls import reverse
 
-from control_plane.models import SourceProfile, SourceTable
+from control_plane.models import (
+    ControlPlaneProfile, ControlPlaneProfileMembership, ControlPlaneProfilePermission,
+    ControlPlaneUser, SourceProfile, SourceTable,
+)
 from reports.models import ReportArtifactAttempt, ReportDefinition, ReportExecution
 
 
@@ -38,6 +41,11 @@ class ReportArtifactReconciliationViewTests(TestCase):
         self.user = get_user_model().objects.create_user(
             username="artifact-admin", password="test-password", is_staff=True
         )
+        account = ControlPlaneUser.objects.create(auth_user=self.user, username=self.user.username)
+        profile = ControlPlaneProfile.objects.create(name="Artifact reconciliation")
+        ControlPlaneProfileMembership.objects.create(user=account, profile=profile)
+        for code in ("view_dashboard", "view_all_reports", "reconcile_report_artifacts"):
+            ControlPlaneProfilePermission.objects.create(profile=profile, permission_id=code)
         self.client.force_login(self.user)
         self.url = reverse(
             "control_plane:report_artifact_reconcile",

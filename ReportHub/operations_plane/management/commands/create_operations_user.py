@@ -7,7 +7,7 @@ from django.core.management.base import BaseCommand, CommandError
 from django.db import transaction
 from django.contrib.auth.password_validation import validate_password
 
-from operations_plane.models import OperationsUser
+from operations_plane.models import OperationsProfile, OperationsUser
 
 
 class Command(BaseCommand):
@@ -18,11 +18,7 @@ class Command(BaseCommand):
         parser.add_argument('--email', default='')
         parser.add_argument('--first-name', default='')
         parser.add_argument('--last-name', default='')
-        parser.add_argument(
-            '--role',
-            choices=[role.value for role in OperationsUser.Role],
-            default=OperationsUser.Role.SUPPORT,
-        )
+        parser.add_argument('--profile', required=True, help='Name of an existing Operations profile.')
 
     def handle(self, *args, **options):
         username = options['username'].strip()
@@ -30,6 +26,10 @@ class Command(BaseCommand):
             raise CommandError('Username cannot be empty.')
         if OperationsUser.objects.filter(username=username).exists():
             raise CommandError('An Operations account with this username already exists.')
+        profile_name = options['profile'].strip()
+        profile = OperationsProfile.objects.filter(name=profile_name).first()
+        if not profile:
+            raise CommandError(f'Profile "{profile_name}" does not exist. Use recover_operations_user or create a profile first.')
 
         password = getpass('Password: ')
         confirmation = getpass('Password (again): ')
@@ -46,7 +46,10 @@ class Command(BaseCommand):
             is_superuser=False,
         )
         try:
-            validate_password(password, auth_user)
+            validate_password(password, user_model(
+                username=username, email=options['email'].strip(),
+                first_name=options['first_name'].strip(), last_name=options['last_name'].strip(),
+            ))
         except ValidationError as error:
             raise CommandError(' '.join(error.messages)) from error
 
@@ -59,12 +62,12 @@ class Command(BaseCommand):
                 email=options['email'].strip(),
                 first_name=options['first_name'].strip(),
                 last_name=options['last_name'].strip(),
-                role=options['role'],
+                profile=profile,
             )
 
         self.stdout.write(
             self.style.SUCCESS(
-                f'Created {operations_user.get_role_display()} account '
+                f'Created account with profile "{profile.name}" '
                 f'"{operations_user.username}".'
             )
         )

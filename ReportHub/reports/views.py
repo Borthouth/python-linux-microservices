@@ -1,11 +1,12 @@
 import json
 import logging
-from django.contrib.auth.decorators import login_required, user_passes_test
+from django.contrib.auth.decorators import login_required
 from django.shortcuts import render, get_object_or_404, redirect
 from django.http import JsonResponse
 from django.db.models import OuterRef, Subquery
 from django.db import transaction
 from django.core.paginator import Paginator
+from django.core.exceptions import PermissionDenied
 from .models import (
     ReportDefinition, 
     SourceTable, 
@@ -24,10 +25,11 @@ from django.template.loader import render_to_string
 from django.http import HttpResponse
 from django.views.decorators.csrf import csrf_exempt
 from django.views.decorators.http import require_POST
+from control_plane.access import has_profile_permission, profile_permission_required
 from control_plane.models import SourceRelationship
 from .query_builder import relationship_groups
 from .ai_design import OllamaUnavailable, generate_report_design
-from .access import report_access_start
+from .access import profile_source_grants, report_access_start
 from .email_webhooks import handle_email_webhook
 from .metadata_views import guard_report_creation, guard_report_mutation
 
@@ -35,8 +37,8 @@ from .metadata_views import guard_report_creation, guard_report_mutation
 logger = logging.getLogger(__name__)
 
 
-def is_admin(user):
-    return user.is_staff or user.is_superuser
+def can_view_all_reports(user):
+    return has_profile_permission(user, "view_all_reports")
 
 
 @login_required
@@ -62,16 +64,21 @@ def report_list(request):
         downloadable_file_path=Subquery(downloadable_execution.values('file_path')[:1]),
     ).order_by('-created_at')
 
-    if not is_admin(request.user):
-        account = getattr(request.user, "control_plane_account", None)
-        if not account or not account.is_active or account.archived_at or not request.user.is_active:
-            reports = reports.none()
-        else:
-            reports = reports.filter(
-                Q(user_recipients__user=account) |
-                Q(profile_recipients__profile__is_active=True,
-                  profile_recipients__profile__memberships__user=account)
-            ).distinct()
+    account = getattr(request.user, "control_plane_account", None)
+    if not account or not account.is_active or account.archived_at or not request.user.is_active:
+        assigned_reports = ReportDefinition.objects.none()
+    else:
+        assigned_reports = ReportDefinition.objects.filter(
+            Q(user_recipients__user=account, user_recipients__created_at__isnull=False) |
+            Q(profile_recipients__profile__is_active=True,
+              profile_recipients__created_at__isnull=False,
+              profile_recipients__profile__memberships__user=account,
+              profile_recipients__profile__memberships__created_at__isnull=False)
+        ).filter(
+            source_id__in=profile_source_grants(account).values("source_id")
+        ).distinct()
+    if not can_view_all_reports(request.user):
+        reports = reports.filter(pk__in=assigned_reports.values("pk"))
 
     if search_query:
         reports = reports.filter(
@@ -85,11 +92,25 @@ def report_list(request):
         reports = reports.filter(is_active=False)
 
     page_obj = Paginator(reports, 15).get_page(request.GET.get('page'))
+    can_run_reports = has_profile_permission(request.user, "run_reports")
+    can_run_all = has_profile_permission(request.user, "run_all_reports")
+    runnable_ids = set()
+    if can_run_reports:
+        runnable_ids = set(assigned_reports.filter(
+            pk__in=[report.pk for report in page_obj]
+        ).values_list("pk", flat=True))
+    if can_run_all and account:
+        source_ids = set(profile_source_grants(account).values_list("source_id", flat=True))
+        runnable_ids.update(report.pk for report in page_obj if report.source_id in source_ids)
+    for report in page_obj:
+        report.can_run = report.pk in runnable_ids
     return render(request, 'reports/report_list.html', {
         'reports': page_obj,
         'page_obj': page_obj,
         'search_query': search_query,
         'status_filter': status_filter,
+        'can_manage_reports': has_profile_permission(request.user, "manage_reports"),
+        'can_view_all_reports': can_view_all_reports(request.user),
         'filter_options': [
             {'value': 'active', 'label': 'Active'},
             {'value': 'inactive', 'label': 'Inactive'},
@@ -98,7 +119,7 @@ def report_list(request):
 
 
 @login_required
-@user_passes_test(is_admin)
+@profile_permission_required("manage_reports")
 @guard_report_creation
 @transaction.atomic
 def report_create(request):
@@ -143,7 +164,7 @@ def report_create(request):
 
 
 @login_required
-@user_passes_test(is_admin)
+@profile_permission_required("manage_reports")
 @guard_report_mutation(post_only=True, may_change_source=True)
 @transaction.atomic
 def report_edit(request, pk):
@@ -194,10 +215,24 @@ def report_edit(request, pk):
 
 
 @login_required
-@user_passes_test(is_admin)
+@require_POST
 def report_run(request, pk):
     report = get_object_or_404(ReportDefinition, pk=pk)
-    
+    can_run_assigned = has_profile_permission(request.user, "run_reports")
+    can_run_all = has_profile_permission(request.user, "run_all_reports")
+    if not can_run_assigned and not can_run_all:
+        raise PermissionDenied
+    account = getattr(request.user, "control_plane_account", None)
+    has_global_access = (
+        can_run_all and account
+        and profile_source_grants(account).filter(source_id=report.source_id).exists()
+    )
+    if not has_global_access and not (can_run_assigned and report_access_start(report, account)):
+        raise Http404
+    if not report.is_active:
+        messages.error(request, "The report must be active before it can be run.")
+        return redirect("reports:report_list")
+
     # Create a pending execution record
     execution = ReportExecution.objects.create(report=report, status='pending')
     
@@ -210,7 +245,7 @@ def report_run(request, pk):
 
 
 @login_required
-@user_passes_test(is_admin)
+@profile_permission_required("manage_reports")
 @guard_report_mutation()
 def report_toggle(request, pk):
     report = get_object_or_404(ReportDefinition, pk=pk)
@@ -220,7 +255,7 @@ def report_toggle(request, pk):
 
 
 @login_required
-@user_passes_test(is_admin)
+@profile_permission_required("manage_reports")
 @guard_report_mutation(post_only=True)
 def report_delete(request, pk):
     if request.method == 'POST':
@@ -230,7 +265,7 @@ def report_delete(request, pk):
 
 
 @login_required
-@user_passes_test(is_admin)
+@profile_permission_required("manage_reports")
 def ajax_load_tables(request):
     source_id = request.GET.get('source_id')
     if not source_id:
@@ -240,6 +275,8 @@ def ajax_load_tables(request):
     return JsonResponse(list(tables), safe=False)
 
 
+@login_required
+@profile_permission_required("manage_reports")
 def ajax_load_table_fields(request):
     table_id = request.GET.get('base_table')
     # Fetch fields belonging to the selected table
@@ -248,7 +285,7 @@ def ajax_load_table_fields(request):
 
 
 @login_required
-@user_passes_test(is_admin)
+@profile_permission_required("manage_reports")
 def ajax_load_table_columns(request):
     table_id = request.GET.get('table_id')
     if not table_id:
@@ -265,7 +302,7 @@ def ajax_load_table_columns(request):
 
 
 @login_required
-@user_passes_test(is_admin)
+@profile_permission_required("manage_reports")
 def ajax_load_related_tables(request):
     source_id = request.GET.get('source_id')
     table_id = request.GET.get('table_id')
@@ -322,7 +359,7 @@ def ajax_load_related_tables(request):
 
 
 @login_required
-@user_passes_test(is_admin)
+@profile_permission_required("manage_reports")
 @require_POST
 def ai_report_design(request):
     try:
@@ -418,14 +455,14 @@ def report_history(request, pk):
     search_query = request.GET.get('q', '').strip()
     status_filter = request.GET.get('status', '')
     executions = report.executions.prefetch_related("file_deliveries").order_by('-created_at')
-    if not is_admin(request.user):
+    if not can_view_all_reports(request.user):
         start = report_access_start(report, getattr(request.user, "control_plane_account", None))
         if not start:
             raise Http404
         executions = executions.filter(created_at__gte=start)
     if search_query:
         search = Q(status__icontains=search_query)
-        if is_admin(request.user):
+        if can_view_all_reports(request.user):
             search |= Q(file_path__icontains=search_query)
         executions = executions.filter(search)
     if status_filter in dict(ReportExecution.STATUS_CHOICES):
@@ -437,6 +474,7 @@ def report_history(request, pk):
         'page_obj': page_obj,
         'search_query': search_query,
         'status_filter': status_filter,
+        'can_view_all_reports': can_view_all_reports(request.user),
         'filter_options': [
             {'value': value, 'label': label}
             for value, label in ReportExecution.STATUS_CHOICES
@@ -478,7 +516,7 @@ def get_internal_minio_client():
 @login_required
 def report_download(request, execution_pk):
     execution = get_object_or_404(ReportExecution.objects.select_related("report"), pk=execution_pk)
-    if not is_admin(request.user):
+    if not can_view_all_reports(request.user):
         start = report_access_start(execution.report, getattr(request.user, "control_plane_account", None))
         if not start or not execution.created_at or execution.created_at < start or execution.status != "completed":
             raise Http404
@@ -518,7 +556,7 @@ def report_download(request, execution_pk):
 
 
 @login_required
-@user_passes_test(is_admin)
+@profile_permission_required("view_all_reports")
 def report_status(request, pk):
     report = get_object_or_404(ReportDefinition, pk=pk)
     

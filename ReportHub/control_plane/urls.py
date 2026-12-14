@@ -23,7 +23,7 @@ app_name = 'control_plane'
 urlpatterns = [
     path(
         'login/',
-        auth_views.LoginView.as_view(
+        accounts.ControlPlaneLoginView.as_view(
             template_name='control_plane/login.html',
             authentication_form=ControlPlaneAuthenticationForm,
         ),
@@ -72,13 +72,13 @@ urlpatterns = [
     path('dashboard/fragment/reports/', dashboard.active_reports_fragment, name='active_reports_fragment'),
 
     path('profile/', accounts.account_profile_view, name='user_profile'),
+    path('password-change/', accounts.account_password_change_view, name='password_change'),
     path('accounts/', accounts.account_list_view, name='account_list'),
     path('accounts/archived/', accounts.archived_accounts_view, name='archived_accounts'),
     path('accounts/<int:account_id>/toggle-active/', accounts.account_toggle_active_view, name='account_toggle_active'),
     path('accounts/<int:account_id>/archive/', accounts.account_archive_view, name='account_archive'),
     path('accounts/<int:account_id>/restore/', accounts.account_restore_view, name='account_restore'),
     path('accounts/<int:account_id>/', accounts.account_edit_view, name='account_edit'),
-    path('accounts/<int:account_id>/sources/', accounts.account_source_access_view, name='account_source_access'),
     path('access-profiles/', accounts.profile_list_view, name='profile_list'),
     path('access-profiles/create/', accounts.profile_create_view, name='profile_create'),
     path('permissions/', accounts.permission_list_view, name='permission_list'),
@@ -125,5 +125,4 @@ urlpatterns = [
     # Dead Letter Queue (DLQ) URLs
     path('dlq/', dlq.dlq_list_view, name='dlq_list'),
     path('dlq/entries/<int:failure_id>/retry/', dlq.dlq_retry_view, name='dlq_retry'),
-    path('dlq/<str:task_id>/requeue/', dlq.dlq_requeue_view, name='dlq_requeue'),
 ]

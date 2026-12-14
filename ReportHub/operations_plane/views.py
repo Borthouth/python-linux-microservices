@@ -4,6 +4,7 @@ from functools import wraps
 from uuid import uuid4
 
 from django.contrib.auth import authenticate, get_user_model, login, logout
+from django.core.exceptions import PermissionDenied
 from django.http import JsonResponse
 from django.shortcuts import redirect, render
 from django.urls import reverse
@@ -33,7 +34,9 @@ def _active_operations_user(user):
     return OperationsUser.objects.filter(
         auth_user=user,
         is_active=True,
-    ).select_related('auth_user').first()
+        auth_user__is_active=True,
+        auth_user__control_plane_account__isnull=True,
+    ).select_related('auth_user', 'profile').prefetch_related('profile__permissions').first()
 
 
 def operations_user_required(view_func):
@@ -46,6 +49,18 @@ def operations_user_required(view_func):
         return view_func(request, *args, **kwargs)
 
     return wrapped
+
+
+def operations_permission_required(*permissions):
+    def decorator(view_func):
+        @operations_user_required
+        @wraps(view_func)
+        def wrapped(request, *args, **kwargs):
+            if not all(request.operations_user.has_permission(p) for p in permissions):
+                raise PermissionDenied
+            return view_func(request, *args, **kwargs)
+        return wrapped
+    return decorator
 
 
 @require_http_methods(['GET', 'POST'])
@@ -76,6 +91,7 @@ def login_view(request):
         if (
             account
             and account.is_active
+            and not hasattr(account.auth_user, 'control_plane_account')
             and authenticated_user
             and authenticated_user.pk == account.auth_user_id
         ):
@@ -95,6 +111,10 @@ def dashboard_view(request):
     )
     searches = OperationsLogSearch.objects.filter(requested_by=operations_user)
     analyses = OperationsLogAnalysis.objects.filter(requested_by=operations_user)
+    if not (operations_user.has_permission('search_logs') or operations_user.has_permission('saved_searches')):
+        searches = searches.none()
+    if not operations_user.has_permission('view_ai'):
+        analyses = analyses.none()
     active_statuses = [
         OperationsLogSearch.Status.QUEUED,
         OperationsLogSearch.Status.RUNNING,
@@ -106,25 +126,29 @@ def dashboard_view(request):
             OperationsLogAnalysis.Status.RUNNING,
         ]
     ).count()
-    try:
-        latest_ingestion = latest_ingestion_time()
-        log_store_available = True
-    except LogStoreUnavailable:
-        logger.warning('Operations dashboard could not reach the ClickHouse log store.')
-        latest_ingestion = None
-        log_store_available = False
+    latest_ingestion = None
+    log_store_available = False
+    can_view_store = operations_user.has_permission('live_logs') or operations_user.has_permission('search_logs')
+    if can_view_store:
+        try:
+            latest_ingestion = latest_ingestion_time()
+            log_store_available = True
+        except LogStoreUnavailable:
+            logger.warning('Operations dashboard could not reach the ClickHouse log store.')
+    widget_options = [('stats', 'Quick activity stats', widget_prefs.show_stats)]
+    if can_view_store:
+        widget_options.append(('log_store', 'Store connectivity', widget_prefs.show_log_store))
+    if operations_user.has_permission('saved_searches'):
+        widget_options.append(('searches', 'Historical searches', widget_prefs.show_searches))
+    if operations_user.has_permission('view_ai'):
+        widget_options.append(('analyses', 'Recent AI analyses', widget_prefs.show_analyses))
     return render(
         request,
         'operations_plane/dashboard_page.html',
         {
             'operations_user': operations_user,
             'widget_prefs': widget_prefs,
-            'widget_options': [
-                ('stats', 'Quick activity stats', widget_prefs.show_stats),
-                ('log_store', 'Store connectivity', widget_prefs.show_log_store),
-                ('searches', 'Historical searches', widget_prefs.show_searches),
-                ('analyses', 'Recent AI analyses', widget_prefs.show_analyses),
-            ],
+            'widget_options': widget_options,
             'stats': {
                 'active_jobs': active_searches + active_analyses,
                 'completed_searches': searches.filter(

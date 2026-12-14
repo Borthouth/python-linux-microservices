@@ -14,9 +14,9 @@ from django.views.decorators.http import require_http_methods
 
 from operations_plane.breadcrumbs import get_operations_breadcrumbs
 from operations_plane.log_store import LogStoreUnavailable, delivery_summary
-from operations_plane.models import OperationsLogSources, OperationsUser
+from operations_plane.models import OperationsLogSources
 from operations_plane.source_status import collection_status, control_directory
-from operations_plane.views import operations_user_required
+from operations_plane.views import operations_permission_required
 from otel.source_policy import SOURCE_CATEGORIES, SOURCE_CHOICES, default_sources
 
 
@@ -59,20 +59,23 @@ def publish_selection(selection):
         temporary.unlink(missing_ok=True)
 
 
-@operations_user_required
+@operations_permission_required('view_log_sources')
 @require_http_methods(['GET', 'POST'])
 def log_sources_view(request):
-    if request.operations_user.role != OperationsUser.Role.ADMIN:
-        raise PermissionDenied
-
     selection = OperationsLogSources.objects.filter(pk=1).first()
     delivery_check_attempted = (
         request.method == 'POST' and request.POST.get('action') == 'delivery-check'
     )
+    if request.method == 'POST':
+        permission = 'check_log_delivery' if delivery_check_attempted else 'change_log_sources'
+        if not request.operations_user.has_permission(permission):
+            raise PermissionDenied
     form = LogSourcesForm(
         request.POST if request.method == 'POST' and not delivery_check_attempted else None,
         initial={'enabled_sources': selection.enabled_sources if selection else default_sources()},
     )
+    if not request.operations_user.has_permission('change_log_sources'):
+        form.fields['enabled_sources'].disabled = True
     delivery_check_form = DeliveryCheckForm(
         request.POST if delivery_check_attempted else None,
         initial={'hours': 24},

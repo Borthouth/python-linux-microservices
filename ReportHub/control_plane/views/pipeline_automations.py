@@ -1,5 +1,7 @@
 from django.shortcuts import render, redirect, get_object_or_404
-from django.contrib.auth.decorators import login_required, user_passes_test
+from django.contrib.auth.decorators import login_required
+from control_plane.access import profile_permission_required
+from django.views.decorators.http import require_POST
 from django.contrib import messages
 from django_celery_beat.models import PeriodicTask, CrontabSchedule
 from control_plane.forms.pipeline_automations import PipelineAutomationForm
@@ -8,15 +10,19 @@ from django.core.paginator import Paginator
 from django.core.exceptions import ValidationError
 from django.db import IntegrityError
 
-def is_system_admin(user):
-    return user.is_authenticated and (user.is_superuser or getattr(user, 'role', None) == 'System Admin')
+
+def _pipeline_tasks():
+    return PeriodicTask.objects.filter(
+        task__in=[value for value, _ in PipelineAutomationForm.base_fields["task_path"].choices],
+    )
+
 
 @login_required
-@user_passes_test(is_system_admin)
+@profile_permission_required("view_pipeline_automations")
 def pipeline_automation_list_view(request):
     query = request.GET.get('q', '').strip()
     status_filter = request.GET.get('status', '')
-    tasks_list = PeriodicTask.objects.all().order_by('name')
+    tasks_list = _pipeline_tasks().order_by('name')
     
     if query:
         tasks_list = tasks_list.filter(name__icontains=query)
@@ -40,7 +46,7 @@ def pipeline_automation_list_view(request):
     })
 
 @login_required
-@user_passes_test(is_system_admin)
+@profile_permission_required("manage_pipeline_automations")
 def pipeline_automation_create_view(request):
     if request.method == 'POST':
         form = PipelineAutomationForm(request.POST)
@@ -87,9 +93,9 @@ def pipeline_automation_create_view(request):
     return render(request, 'control_plane/create_pipeline_automation.html', {'form': form, 'is_edit': False})
 
 @login_required
-@user_passes_test(is_system_admin)
+@profile_permission_required("manage_pipeline_automations")
 def pipeline_automation_edit_view(request, task_id):
-    task = get_object_or_404(PeriodicTask, id=task_id)
+    task = get_object_or_404(_pipeline_tasks(), id=task_id)
     
     old_name = task.name
     old_task_path = task.task
@@ -153,9 +159,10 @@ def pipeline_automation_edit_view(request, task_id):
     return render(request, 'control_plane/create_pipeline_automation.html', {'form': form, 'is_edit': True, 'task': task})
 
 @login_required
-@user_passes_test(is_system_admin)
+@profile_permission_required("manage_pipeline_automations")
+@require_POST
 def pipeline_automation_toggle_active_view(request, task_id):
-    task = get_object_or_404(PeriodicTask, id=task_id)
+    task = get_object_or_404(_pipeline_tasks(), id=task_id)
     old_status = "Enabled" if task.enabled else "Disabled"
     task.enabled = not task.enabled
     task.save()
@@ -177,19 +184,21 @@ def pipeline_automation_toggle_active_view(request, task_id):
     return redirect('control_plane:pipeline_automation_list')
 
 @login_required
-@user_passes_test(is_system_admin)
+@profile_permission_required("run_pipeline_automations")
+@require_POST
 def run_pipeline_automation_manually_view(request, task_id):
-    task = get_object_or_404(PeriodicTask, id=task_id)
+    task = get_object_or_404(_pipeline_tasks(), id=task_id)
     from celery import current_app
     current_app.send_task(task.task)
     messages.info(request, f"Pipeline automation '{task.name}' triggered manually.")
     return redirect('control_plane:pipeline_automation_list')
 
 @login_required
-@user_passes_test(is_system_admin)
+@profile_permission_required("manage_pipeline_automations")
+@require_POST
 def delete_pipeline_automation_view(request, task_id):
     if request.method == 'POST':
-        task = get_object_or_404(PeriodicTask, id=task_id)
+        task = get_object_or_404(_pipeline_tasks(), id=task_id)
         name = task.name
         
         changes_dict = {

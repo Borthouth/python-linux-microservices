@@ -29,9 +29,11 @@
                     <td class="py-3.5 px-4 font-mono text-slate-400 text-xs whitespace-nowrap">{{ log.created_at|date:"Y-m-d H:i:s" }}</td>
                     <td class="py-3.5 px-4 font-medium text-white text-xs">
                         {% if log.report %}
+                            {% if 'manage_reports' in control_permissions %}
                             <a href="{% url 'reports:report_edit' log.report.pk %}" class="hover:text-indigo-400 transition-colors">
                                 {{ log.report.name }}
                             </a>
+                            {% else %}{{ log.report.name }}{% endif %}
                         {% else %}
                             <span class="text-slate-500 italic">Standalone</span>
                         {% endif %}
@@ -77,14 +79,14 @@
                                 </button>
                             {% endif %}
 
-                            {% if log.status != 'skipped' %}<form action="{% url 'control_plane:email_audit_requeue' log.pk %}" method="post" class="inline">
+                            {% if 'retry_email_delivery' in control_permissions and log.status != 'skipped' %}<form action="{% url 'control_plane:email_audit_requeue' log.pk %}" method="post" class="inline">
                                 {% csrf_token %}
                                 <button type="submit" class="px-2.5 py-1 bg-sky-500/10 hover:bg-sky-500/20 text-sky-400 border border-sky-500/20 text-xs font-medium rounded-lg transition-all shadow-sm">
                                     Re-queue
                                 </button>
                             </form>{% endif %}
 
-                            <!-- Delete Button Triggering Confirmation Modal -->
+                            {% if 'delete_email_audit' in control_permissions %}
                             <button type="button"
                                     data-delete-url="{% url 'control_plane:email_audit_delete' log.pk %}"
                                     data-recipients="{{ log.recipients }}"
@@ -92,6 +94,7 @@
                                     class="px-2.5 py-1 bg-red-500/10 hover:bg-red-500/20 text-red-400 text-xs font-medium rounded-lg border border-red-500/20 transition-all">
                                 Delete
                             </button>
+                            {% endif %}
                         </div>
                     </td>
                 </tr>

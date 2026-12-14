@@ -9,7 +9,7 @@ from django.contrib.auth import get_user_model
 from django.test import Client, TestCase
 from django.urls import reverse
 
-from operations_plane.models import OperationsLogSources, OperationsUser
+from operations_plane.models import OperationsLogSources, OperationsProfile, OperationsUser
 from operations_plane.source_status import collection_status
 from otel.source_policy import default_sources, filter_conditions
 
@@ -23,13 +23,14 @@ class LogSourceTests(TestCase):
         self.addCleanup(override.disable)
         self.auth_user = get_user_model().objects.create_user(username=str(uuid4()))
         self.account = OperationsUser.objects.create(
-            auth_user=self.auth_user, username='source-admin', role=OperationsUser.Role.ADMIN,
+            auth_user=self.auth_user, username='source-admin',
+            profile=OperationsProfile.objects.get(name='Operations Admin'),
         )
         self.client.force_login(self.auth_user)
         self.url = reverse('operations_plane:log_sources')
 
     def test_support_cannot_view_or_change_sources(self):
-        self.account.role = OperationsUser.Role.SUPPORT
+        self.account.profile = OperationsProfile.objects.get(name='Support Staff')
         self.account.save()
         self.assertEqual(self.client.get(self.url).status_code, 403)
         self.assertEqual(self.client.post(self.url, {'enabled_sources': []}).status_code, 403)

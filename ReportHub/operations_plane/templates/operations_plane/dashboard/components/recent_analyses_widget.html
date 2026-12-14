@@ -5,7 +5,7 @@
                 <p class="text-[11px] font-semibold uppercase tracking-wider text-slate-500">On-demand AI</p>
                 <h2 id="recent-analyses-title" class="mt-2 text-lg font-semibold text-white">Recent analyses</h2>
             </div>
-            <a href="{% url 'operations_plane:logs' %}" class="text-xs font-medium text-indigo-300 transition hover:text-indigo-200">Analyze logs</a>
+            {% if operations_permissions.search_logs %}<a href="{% url 'operations_plane:logs' %}" class="text-xs font-medium text-indigo-300 transition hover:text-indigo-200">Analyze logs</a>{% endif %}
         </div>
         <ul class="mt-5 divide-y divide-slate-800">
             {% for job in recent_analyses %}

@@ -8,8 +8,12 @@ This section describes the current behavior. Later sections retain the rollout
 history, including older full-range AI behavior that new saved-event runs
 supersede.
 
-**December 10 stopping checkpoint:** the on-demand delivery-check changes and
-tests are uncommitted. No live Operations service was tested for this change.
+**December 10 stopping checkpoint:** changes and tests remain uncommitted.
+Operations migrations through `0013` are applied, and Operations workers were
+restarted after the profile-permission changes. A 151-test account,
+authorization and Operations regression batch passed; this was not a full
+suite or an end-to-end live delivery check. Permissions are profile-based;
+job revocation is cooperative and cannot recall in-flight external requests.
 Review the worktree and service state before continuing; keep the OTel
 collector and the parked items below unchanged unless explicitly resumed.
 
@@ -73,8 +77,8 @@ checkpoint below is retained as historical context.
   selected results and saved-run entries explicitly distinguish Filtered saved
   events from Unfiltered saved events; unfiltered still retains original search
   constraints. Legacy full-range results keep their separate scope label.
-- Operations migrations through `0010_saved_result_analysis_filters` are
-  applied. At the earlier UI milestone, the Operations suite passed **52 tests**; migration consistency,
+- At the earlier UI milestone, Operations migrations through
+  `0010_saved_result_analysis_filters` were applied and the Operations suite passed **52 tests**; migration consistency,
   JavaScript syntax and diff whitespace checks passed. This is not a new
   full-repository test run, nor a repeat of all infrastructure probes below.
 - Browser verification covered filtered rows, one-result-at-a-time run

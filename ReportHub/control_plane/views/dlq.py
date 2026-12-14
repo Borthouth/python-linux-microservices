@@ -1,5 +1,6 @@
 import logging
-from django.contrib.auth.decorators import login_required, user_passes_test
+from django.contrib.auth.decorators import login_required
+from control_plane.access import profile_permission_required
 from django.contrib import messages
 from django.core.paginator import Paginator
 from django.shortcuts import get_object_or_404, redirect, render
@@ -7,10 +8,6 @@ from django.views.decorators.http import require_POST
 from control_plane.dlq import DispatchUncertain, REPORT_TASK, RetryRejected, requeue_failure
 from control_plane.models import DeadLetterTask
 logger = logging.getLogger(__name__)
-
-
-def is_admin(user):
-    return user.is_staff or user.is_superuser
 
 
 def load_dlq_entries():
@@ -41,7 +38,7 @@ def load_dlq_entries():
 
 
 @login_required
-@user_passes_test(is_admin)
+@profile_permission_required("view_dlq")
 def dlq_list_view(request):
     search_query = request.GET.get("q", "").strip()
     status_filter = request.GET.get("status", "")
@@ -80,15 +77,7 @@ def dlq_list_view(request):
 
 
 @login_required
-@user_passes_test(is_admin)
-@require_POST
-def dlq_requeue_view(request, task_id):
-    messages.error(request, "This older entry does not contain supported retry details.")
-    return redirect("control_plane:dlq_list")
-
-
-@login_required
-@user_passes_test(is_admin)
+@profile_permission_required("retry_dlq")
 @require_POST
 def dlq_retry_view(request, failure_id):
     failure = get_object_or_404(DeadLetterTask, pk=failure_id)

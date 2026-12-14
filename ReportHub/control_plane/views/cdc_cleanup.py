@@ -2,7 +2,10 @@ import logging
 from uuid import uuid4
 
 from django.contrib import messages
-from django.contrib.auth.decorators import login_required, user_passes_test
+from django.contrib.auth.decorators import login_required
+from functools import wraps
+from control_plane.access import authorized_source_ids, profile_permission_required
+from control_plane.models import Role
 from django.core.paginator import Paginator
 from django.db import transaction
 from django.db.models import Exists, OuterRef, Q
@@ -13,8 +16,6 @@ from django.views.decorators.http import require_http_methods, require_POST
 from kombu.exceptions import OperationalError
 
 
-def is_admin(user):
-    return user.is_staff or user.is_superuser
 
 from control_plane.breadcrumbs import get_breadcrumbs_for_request
 from control_plane.models import (
@@ -36,6 +37,23 @@ from etl.cdc_cleanup import (
 
 
 logger = logging.getLogger(__name__)
+
+
+def cleanup_source_required(model, kwarg):
+    def decorate(view):
+        @wraps(view)
+        def guarded(request, *args, **kwargs):
+            source_field = (
+                "source_table__source_id__in" if model is CdcTableRebuild
+                else "rebuild__source_table__source_id__in"
+            )
+            get_object_or_404(
+                model, pk=kwargs[kwarg],
+                **{source_field: authorized_source_ids(request.user, role=Role.ADMIN)},
+            )
+            return view(request, *args, **kwargs)
+        return guarded
+    return decorate
 
 
 def _cleanup_redirect(request, *, rebuild_pk=None, cleanup_pk=None):
@@ -93,7 +111,7 @@ def _queue_cleanup_task(request, cleanup, task):
 
 
 @login_required
-@user_passes_test(is_admin)
+@profile_permission_required("view_cdc_cleanup")
 @require_http_methods(["GET"])
 def cdc_cleanup_list_view(request):
     query = request.GET.get("q", "").strip()
@@ -107,7 +125,7 @@ def cdc_cleanup_list_view(request):
         external_operation_uncertain=True,
         uncertainty_override_at__isnull=True,
     )
-    sources = SourceProfile.objects.annotate(
+    sources = SourceProfile.objects.filter(pk__in=authorized_source_ids(request.user)).annotate(
         has_rebuild=Exists(rebuilds),
         has_cleanup=Exists(cleanups),
         cleanup_blocked=Exists(uncertain),
@@ -139,10 +157,10 @@ def cdc_cleanup_list_view(request):
 
 
 @login_required
-@user_passes_test(is_admin)
+@profile_permission_required("view_cdc_cleanup")
 @require_http_methods(["GET"])
 def cdc_cleanup_source_view(request, source_pk):
-    source = get_object_or_404(SourceProfile, pk=source_pk)
+    source = get_object_or_404(SourceProfile, pk=source_pk, pk__in=authorized_source_ids(request.user))
     jobs = CdcResourceCleanup.objects.select_related(
         "rebuild__source_table__source",
         "created_by",
@@ -150,6 +168,7 @@ def cdc_cleanup_source_view(request, source_pk):
     return render(request, "control_plane/cdc_cleanup.html", {
         "view_level": "source",
         "source": source,
+        "can_manage_cleanup": source.pk in authorized_source_ids(request.user, role=Role.ADMIN),
         "candidates": cleanup_candidates(source_id=source.pk),
         "cleanup_jobs": jobs,
         "uncertain_cleanups": CdcResourceCleanup.objects.filter(
@@ -161,7 +180,7 @@ def cdc_cleanup_source_view(request, source_pk):
 
 
 @login_required
-@user_passes_test(is_admin)
+@profile_permission_required("view_cdc_cleanup")
 @require_http_methods(["GET"])
 def cdc_cleanup_attempt_view(request, cleanup_pk):
     cleanup = get_object_or_404(
@@ -169,6 +188,7 @@ def cdc_cleanup_attempt_view(request, cleanup_pk):
             "rebuild__source_table__source", "created_by", "updated_by",
         ).prefetch_related("items"),
         pk=cleanup_pk,
+        rebuild__source_table__source_id__in=authorized_source_ids(request.user),
     )
     breadcrumbs = get_breadcrumbs_for_request(request)
     breadcrumbs.insert(-1, {
@@ -181,11 +201,15 @@ def cdc_cleanup_attempt_view(request, cleanup_pk):
     return render(request, "control_plane/cdc_cleanup_attempt.html", {
         "cleanup": cleanup,
         "breadcrumbs": breadcrumbs,
+        "can_manage_cleanup": cleanup.rebuild.source_table.source_id in authorized_source_ids(
+            request.user, role=Role.ADMIN,
+        ),
     })
 
 
 @login_required
-@user_passes_test(is_admin)
+@profile_permission_required("manage_cdc_cleanup")
+@cleanup_source_required(CdcTableRebuild, "rebuild_pk")
 @require_POST
 def cdc_cleanup_scan_view(request, rebuild_pk):
     try:
@@ -233,7 +257,8 @@ def cdc_cleanup_scan_view(request, rebuild_pk):
 
 
 @login_required
-@user_passes_test(is_admin)
+@profile_permission_required("manage_cdc_cleanup")
+@cleanup_source_required(CdcResourceCleanup, "cleanup_pk")
 @require_POST
 def cdc_cleanup_confirm_view(request, cleanup_pk):
     if request.POST.get("confirm_cleanup") != "yes":
@@ -289,7 +314,8 @@ def cdc_cleanup_confirm_view(request, cleanup_pk):
 
 
 @login_required
-@user_passes_test(is_admin)
+@profile_permission_required("manage_cdc_cleanup")
+@cleanup_source_required(CdcResourceCleanup, "cleanup_pk")
 @require_POST
 def cdc_cleanup_recover_view(request, cleanup_pk):
     if request.POST.get("acknowledge_uncertain") != "yes":
@@ -350,7 +376,8 @@ def cdc_cleanup_recover_view(request, cleanup_pk):
 
 
 @login_required
-@user_passes_test(is_admin)
+@profile_permission_required("manage_cdc_cleanup")
+@cleanup_source_required(CdcResourceCleanup, "cleanup_pk")
 @require_POST
 def cdc_cleanup_override_view(request, cleanup_pk):
     reason = request.POST.get("reason", "").strip()

@@ -8,7 +8,7 @@ from django.test import RequestFactory, SimpleTestCase
 from django.urls import reverse
 
 from operations_plane.log_store import LogStoreUnavailable
-from operations_plane.models import OperationsLogSources, OperationsUser
+from operations_plane.models import OperationsLogSources
 from operations_plane.source_views import log_sources_view
 from otel.source_policy import SOURCE_CATEGORIES
 
@@ -17,7 +17,7 @@ class DeliveryCheckUITests(SimpleTestCase):
     def setUp(self):
         self.factory = RequestFactory()
         self.path = reverse('operations_plane:log_sources')
-        self.admin = SimpleNamespace(role=OperationsUser.Role.ADMIN)
+        self.admin = SimpleNamespace(has_permission=lambda permission: True)
         self.status = {
             'applied': False,
             'pending': False,
@@ -44,7 +44,9 @@ class DeliveryCheckUITests(SimpleTestCase):
 
     def render_page(self, render):
         template_name = render.call_args.args[1]
-        return get_template(template_name).render(self.render_context(render))
+        context = dict(self.render_context(render))
+        context['operations_permissions'] = {'change_log_sources': True, 'check_log_delivery': True}
+        return get_template(template_name).render(context)
 
     @patch('operations_plane.source_views.delivery_summary')
     @patch('operations_plane.source_views.render')
@@ -141,7 +143,7 @@ class DeliveryCheckUITests(SimpleTestCase):
     def test_support_user_cannot_run_or_view_admin_delivery_check(
         self, active_user, selection_filter, render,
     ):
-        active_user.return_value = SimpleNamespace(role=OperationsUser.Role.SUPPORT)
+        active_user.return_value = SimpleNamespace(has_permission=lambda permission: False)
 
         with self.assertRaises(PermissionDenied):
             log_sources_view(self.request('post', {'action': 'delivery-check', 'hours': '24'}))

@@ -45,9 +45,10 @@
                                 <p class="text-xs text-slate-400 mt-0.5 break-all">Schema: <span class="text-slate-300">{{ source_table.schema_name }}</span></p>
                             </div>
                             <div class="flex flex-wrap items-center gap-2 text-xs">
-                                <button type="button" onclick="toggleTableFields('{{ source_table.table_name }}', true)" class="px-3 py-1.5 bg-slate-800 hover:bg-slate-700 text-slate-300 rounded-lg border border-slate-700 transition-all">Select All</button>
+                                {% if can_manage %}<button type="button" onclick="toggleTableFields('{{ source_table.table_name }}', true)" class="px-3 py-1.5 bg-slate-800 hover:bg-slate-700 text-slate-300 rounded-lg border border-slate-700 transition-all">Select All</button>
                                 <button type="button" onclick="toggleTableFields('{{ source_table.table_name }}', false)" class="px-3 py-1.5 bg-slate-800 hover:bg-slate-700 text-slate-300 rounded-lg border border-slate-700 transition-all">Deselect All</button>
-                                {% if source_table.can_start_cdc_rebuild %}
+                                {% endif %}
+                                {% if can_manage and source_table.can_start_cdc_rebuild and 'run_cdc_rebuild' in control_permissions %}
                                 <a href="{% url 'control_plane:cdc_rebuild_start' source_table.pk %}" class="px-3 py-1.5 rounded-lg border border-sky-500/30 bg-sky-500/10 text-sky-300 hover:bg-sky-500/20 font-medium">Rebuild CDC table</a>
                                 {% endif %}
                             </div>
@@ -75,7 +76,7 @@
                                 <div class="flex min-w-0 items-start gap-3">
                                     <input type="checkbox" name="selected_fields" value="{{ field_key }}" id="field-{{ field_key }}"
                                            class="table-field-{{ source_table.table_name }} shrink-0 rounded border-slate-700 bg-slate-800 text-indigo-600 focus:ring-indigo-500 h-4 w-4 mt-0.5"
-                                           {% if field_key in enabled_set or field_key not in mapped_field_keys %}checked{% endif %}>
+                                           {% if field_key in enabled_set or field_key not in mapped_field_keys %}checked{% endif %} {% if not can_manage %}disabled{% endif %}>
                                     <div class="min-w-0 flex-1">
                                         <div class="flex flex-wrap items-center gap-1.5">
                                             <label for="field-{{ field_key }}" class="min-w-0 text-sm {% if field.field_name in source_table.primary_key_fields %}text-amber-200{% else %}text-slate-300{% endif %} font-mono cursor-pointer break-all" title="{{ field.field_name }}">{{ field.field_name }}</label>
@@ -100,7 +101,7 @@
                     </div>
                     {% endfor %}
 
-                    {% if tables_qs %}
+                    {% if tables_qs and can_manage %}
                     <div class="flex justify-end space-x-3 pt-4 border-t border-slate-800">
                         <button type="submit" class="px-6 py-2.5 bg-indigo-600 hover:bg-indigo-500 text-white text-sm font-medium rounded-xl shadow-lg shadow-indigo-600/20 transition-all">
                             Save Warehouse Schema Selection

@@ -3,10 +3,13 @@ from unittest.mock import patch
 
 from django.contrib.auth import get_user_model
 from django.contrib.auth.models import AnonymousUser
+from django.core.exceptions import PermissionDenied
 from django.core.management import call_command
 from django.core.management.base import CommandError
 from django.db import IntegrityError, connection, transaction
 from django.db.migrations.executor import MigrationExecutor
+from django.db.migrations.recorder import MigrationRecorder
+from django.http import HttpResponse
 from django.template.loader import render_to_string
 from django.test import Client, RequestFactory, TestCase, TransactionTestCase, override_settings
 from django.urls import reverse
@@ -15,8 +18,11 @@ from django.utils import timezone
 from control_plane.access import (
     authorized_source_ids,
     effective_announcement_permissions,
+    effective_profile_permissions,
     effective_source_roles,
     has_announcement_permission,
+    has_profile_permission,
+    profile_permission_required,
 )
 from control_plane.forms.accounts import ControlPlaneSelfProfileForm, ControlPlaneUserForm
 from control_plane.models import (
@@ -30,7 +36,6 @@ from control_plane.models import (
     DbChoice,
     Role,
     SourceProfile,
-    UserSourceAccess,
 )
 from operations_plane.models import OperationsUser
 from control_plane.utils import USER_DETAILS_ERROR
@@ -47,6 +52,13 @@ class ControlPlaneAccountTests(TestCase):
             password="Legacy-admin-password-92!",
             is_staff=True,
         )
+        admin_account = ControlPlaneUser.objects.create(
+            auth_user=self.admin, username="legacy-admin",
+        )
+        admin_profile = ControlPlaneProfile.objects.create(name="Account test administrators")
+        ControlPlaneProfileMembership.objects.create(user=admin_account, profile=admin_profile)
+        for code in ("view_accounts", "view_profiles", "manage_accounts", "view_dashboard"):
+            ControlPlaneProfilePermission.objects.create(profile=admin_profile, permission_id=code)
 
     def create_control_plane_account(self, username, password="Control-password-92!"):
         auth_user = self.user_model.objects.create_user(
@@ -61,6 +73,22 @@ class ControlPlaneAccountTests(TestCase):
             email=f"{username}@example.test",
         )
         return account
+
+    def test_navbar_uses_available_name_or_account_username(self):
+        account = self.admin.control_plane_account
+        self.client.force_login(self.admin)
+        for first, last, expected in (
+            ("First", "Last", "First Last"),
+            ("First", "", "First"),
+            ("", "Last", "Last"),
+            ("", "", account.username),
+        ):
+            with self.subTest(first=first, last=last):
+                account.first_name = first
+                account.last_name = last
+                account.save(update_fields=["first_name", "last_name"])
+                response = self.client.get(reverse("control_plane:account_list"))
+                self.assertContains(response, f'<span class="max-w-32 truncate">{expected}</span>')
 
     def test_control_plane_login_maps_app_username_to_uuid_user(self):
         account = self.create_control_plane_account("keith")
@@ -139,7 +167,7 @@ class ControlPlaneAccountTests(TestCase):
             **data, "username": "duplicate-email",
         })
         self.assertContains(response, USER_DETAILS_ERROR)
-        self.assertEqual(ControlPlaneUser.objects.count(), 1)
+        self.assertEqual(ControlPlaneUser.objects.exclude(auth_user=self.admin).count(), 1)
 
         other = self.create_control_plane_account("other-email")
         response = self.client.post(reverse("control_plane:account_edit", args=[other.pk]), {
@@ -169,7 +197,7 @@ class ControlPlaneAccountTests(TestCase):
                 "password": "Strong-onboard-password-92!", "role": Role.VIEWER,
             })
         self.assertContains(response, USER_DETAILS_ERROR)
-        self.assertEqual(ControlPlaneUser.objects.count(), 1)
+        self.assertEqual(ControlPlaneUser.objects.exclude(auth_user=self.admin).count(), 1)
         self.assertEqual(self.user_model.objects.count(), 2)
 
     def test_onboarding_allows_email_used_by_operations_account(self):
@@ -220,6 +248,19 @@ class ControlPlaneAccountTests(TestCase):
         self.assertEqual(unlinked_response.status_code, 200)
         self.assertNotIn("_auth_user_id", unlinked_client.session)
 
+    def test_unknown_username_cannot_authenticate_blank_username_user(self):
+        user = self.user_model(username="")
+        user.set_password("Unlinked-user-password-92!")
+        user.save()
+
+        response = self.client.post(reverse("control_plane:login"), {
+            "username": "not-an-account",
+            "password": "Unlinked-user-password-92!",
+        })
+
+        self.assertEqual(response.status_code, 200)
+        self.assertNotIn("_auth_user_id", self.client.session)
+
     def test_operations_credentials_cannot_sign_in_to_control_plane(self):
         auth_user = self.user_model.objects.create_user(
             username=str(uuid4()),
@@ -228,7 +269,6 @@ class ControlPlaneAccountTests(TestCase):
         OperationsUser.objects.create(
             auth_user=auth_user,
             username="operations-only",
-            role=OperationsUser.Role.SUPPORT,
         )
 
         response = Client().post(
@@ -260,6 +300,70 @@ class ControlPlaneAccountTests(TestCase):
             str(account.auth_user_id),
         )
 
+    def test_profile_permissions_combine_active_grants_without_staff_override(self):
+        account = self.create_control_plane_account("permission-user")
+        first = ControlPlaneProfile.objects.create(name="First")
+        second = ControlPlaneProfile.objects.create(name="Second")
+        inactive = ControlPlaneProfile.objects.create(name="Inactive", is_active=False)
+        permission = ControlPlanePermission.objects.create(
+            code="test_manage_reports", name="Manage reports", category="Reports",
+        )
+        other = ControlPlanePermission.objects.create(
+            code="test_view_reports", name="View reports", category="Reports",
+        )
+        disabled = ControlPlanePermission.objects.create(
+            code="test_disabled", name="Disabled", category="Reports", is_active=False,
+        )
+        for profile in (first, second, inactive):
+            ControlPlaneProfileMembership.objects.create(user=account, profile=profile)
+        ControlPlaneProfilePermission.objects.create(profile=first, permission=permission)
+        ControlPlaneProfilePermission.objects.create(profile=second, permission=other)
+        ControlPlaneProfilePermission.objects.create(profile=first, permission=disabled)
+        ControlPlaneProfilePermission.objects.create(
+            profile=inactive,
+            permission=ControlPlanePermission.objects.create(
+                code="test_inactive_profile", name="Inactive", category="Reports",
+            ),
+        )
+
+        self.assertEqual(effective_profile_permissions(account.auth_user), {
+            "test_manage_reports", "test_view_reports",
+        })
+        self.assertTrue(has_profile_permission(account.auth_user, "test_manage_reports"))
+        self.assertFalse(has_profile_permission(self.admin, "test_manage_reports"))
+        self.assertEqual(effective_profile_permissions(AnonymousUser()), set())
+
+        account.is_active = False
+        account.save(update_fields=["is_active"])
+        self.assertEqual(effective_profile_permissions(account.auth_user), set())
+
+    def test_profile_permission_decorator_enforces_view_access(self):
+        account = self.create_control_plane_account("view-user")
+        profile = ControlPlaneProfile.objects.create(name="Report builders")
+        permission = ControlPlanePermission.objects.create(
+            code="test_create_report", name="Create reports", category="Reports",
+        )
+        ControlPlaneProfileMembership.objects.create(user=account, profile=profile)
+        ControlPlaneProfilePermission.objects.create(profile=profile, permission=permission)
+
+        @profile_permission_required("test_create_report")
+        def protected_view(request):
+            return HttpResponse("Allowed")
+
+        request = RequestFactory().get("/protected/")
+        request.user = AnonymousUser()
+        self.assertEqual(protected_view(request).status_code, 302)
+        request.user = self.admin
+        with self.assertRaises(PermissionDenied):
+            protected_view(request)
+        request.user = account.auth_user
+        self.assertEqual(protected_view(request).status_code, 200)
+
+        profile.is_active = False
+        profile.save(update_fields=["is_active"])
+        with self.assertRaises(PermissionDenied):
+            protected_view(request)
+
     def test_multiple_users_share_profile_source_permissions(self):
         source = SourceProfile.objects.create(
             name="Shared profile source",
@@ -278,12 +382,6 @@ class ControlPlaneAccountTests(TestCase):
         second = self.create_control_plane_account("profile-user-b")
         ControlPlaneProfileMembership.objects.create(user=first, profile=profile)
         ControlPlaneProfileMembership.objects.create(user=second, profile=profile)
-        UserSourceAccess.objects.create(
-            user=first.auth_user,
-            source=source,
-            role=Role.VIEWER,
-        )
-
         for account in (first, second):
             with self.subTest(username=account.username):
                 self.assertEqual(
@@ -313,6 +411,7 @@ class ControlPlaneAccountTests(TestCase):
         )
         account = self.create_control_plane_account("cdc-profile-user")
         ControlPlaneProfileMembership.objects.create(user=account, profile=profile)
+        ControlPlaneProfilePermission.objects.create(profile=profile, permission_id="run_cdc_rebuild")
 
         self.assertEqual(list(_visible_sources(account.auth_user)), [source])
         self.assertFalse(_can_resume_rebuild(account.auth_user, source.pk))
@@ -374,43 +473,21 @@ class ControlPlaneAccountTests(TestCase):
         account.save()
         identity = f"Friendly Person (friendly-user) [User ID: {account.auth_user_id}]"
         self.client.force_login(self.admin)
-        response = self.client.get(reverse("control_plane:account_source_access", args=[account.pk]))
-        self.assertContains(response, identity)
-        source = SourceProfile.objects.create(
-            name="Direct test source", db_type=DbChoice.POSTGRESQL, host="localhost",
-            database_name="synthetic", username="reader",
-        )
-        response = self.client.post(reverse("control_plane:account_source_access", args=[account.pk]), {
-            "action": "save", "source": source.pk, "role": Role.VIEWER,
-        }, follow=True)
-        self.assertContains(response, f"Data source access updated for {identity}.")
         response = self.client.post(
             reverse("control_plane:account_toggle_active", args=[account.pk]), follow=True,
         )
         self.assertContains(response, f"{identity} has been deactivated.")
 
-    def test_direct_source_permissions_change_only_the_selected_grant(self):
+    def test_direct_source_grant_endpoint_removed(self):
         account = self.create_control_plane_account("direct-access")
-        first = SourceProfile.objects.create(
-            name="Direct first", db_type=DbChoice.POSTGRESQL, host="localhost",
-            database_name="synthetic", username="reader",
-        )
         second = SourceProfile.objects.create(
             name="Direct second", db_type=DbChoice.POSTGRESQL, host="localhost",
             database_name="synthetic", username="reader",
         )
-        existing = UserSourceAccess.objects.create(user=account.auth_user, source=second, role=Role.ADMIN)
         self.client.force_login(self.admin)
-        url = reverse("control_plane:account_source_access", args=[account.pk])
-        self.client.post(url, {"action": "save", "source": first.pk, "role": Role.ANALYST})
-        first_grant = UserSourceAccess.objects.get(user=account.auth_user, source=first)
-        self.assertEqual(first_grant.role, Role.ANALYST)
-        existing.refresh_from_db()
-        self.assertEqual(existing.role, Role.ADMIN)
-        self.client.post(url, {"action": "remove", "grant_id": first_grant.pk})
-        self.assertFalse(UserSourceAccess.objects.filter(pk=first_grant.pk).exists())
-        self.assertTrue(UserSourceAccess.objects.filter(pk=existing.pk, role=Role.ADMIN).exists())
-        self.assertTrue(UserSourceAccess.objects.filter(pk=existing.pk, role=Role.ADMIN).exists())
+        url = f"/control-plane/accounts/{account.pk}/sources/"
+        self.assertEqual(self.client.post(url, {"action": "remove", "grant_id": second.pk}).status_code, 404)
+        self.assertEqual(effective_source_roles(account.auth_user), {})
 
     def test_account_creation_and_edit_messages_include_name_and_user_id(self):
         self.client.force_login(self.admin)
@@ -448,6 +525,22 @@ class ControlPlaneAccountTests(TestCase):
         self.assertContains(response, "?q=paging-account&amp;status=active&amp;page=1")
         self.assertEqual(len(response.context["page_obj"]), 1)
 
+    def test_profile_shows_username_without_allowing_self_service_changes(self):
+        account = self.create_control_plane_account("profile-login")
+        self.client.force_login(account.auth_user)
+        url = reverse("control_plane:user_profile")
+        response = self.client.get(url)
+        self.assertContains(response, f">{account.username}</p>")
+        self.assertNotContains(response, str(account.auth_user.username))
+        self.assertNotContains(response, 'name="username"')
+        response = self.client.post(url, {
+            "username": "tampered", "email": account.email,
+            "first_name": "First", "last_name": "Last",
+        })
+        self.assertRedirects(response, url)
+        account.refresh_from_db()
+        self.assertEqual(account.username, "profile-login")
+
     def test_control_plane_user_profile_edits_sync_to_auth_user(self):
         account = self.create_control_plane_account("self-profile")
         self.client.force_login(account.auth_user)
@@ -468,6 +561,54 @@ class ControlPlaneAccountTests(TestCase):
         self.assertEqual(account.auth_user.first_name, "Updated")
         self.assertEqual(account.email, "updated@example.test")
         self.assertEqual(account.auth_user.email, account.email)
+
+    @override_settings(AUTH_PASSWORD_VALIDATORS=[
+        {
+            "NAME": "django.contrib.auth.password_validation.MinimumLengthValidator",
+            "OPTIONS": {"min_length": 12},
+        },
+    ])
+    def test_password_change_shows_configured_requirements_as_a_list(self):
+        account = self.create_control_plane_account("password-user")
+        self.client.force_login(account.auth_user)
+
+        response = self.client.get(reverse("control_plane:password_change"))
+
+        self.assertContains(response, 'aria-describedby="password-requirements"')
+        self.assertContains(response, "<li>Your password must contain at least 12 characters.</li>")
+        self.assertNotContains(response, "Your password can’t be entirely numeric.")
+
+    def test_profile_password_change_keeps_current_session(self):
+        account = self.create_control_plane_account("password-user")
+        self.client.force_login(account.auth_user)
+        profile = self.client.get(reverse("control_plane:user_profile"))
+        self.assertContains(profile, reverse("control_plane:password_change"))
+
+        response = self.client.post(reverse("control_plane:password_change"), {
+            "old_password": "Control-password-92!",
+            "new_password1": "New-password-93!",
+            "new_password2": "New-password-93!",
+        })
+
+        self.assertRedirects(response, reverse("control_plane:user_profile"))
+        account.auth_user.refresh_from_db()
+        self.assertTrue(account.auth_user.check_password("New-password-93!"))
+        self.assertEqual(self.client.session["_auth_user_id"], str(account.auth_user_id))
+
+    def test_profile_password_change_rejects_wrong_current_password(self):
+        account = self.create_control_plane_account("password-user")
+        self.client.force_login(account.auth_user)
+
+        response = self.client.post(reverse("control_plane:password_change"), {
+            "old_password": "incorrect",
+            "new_password1": "New-password-93!",
+            "new_password2": "New-password-93!",
+        })
+
+        self.assertEqual(response.status_code, 200)
+        self.assertFormError(response.context["form"], "old_password", "Your old password was entered incorrectly. Please enter it again.")
+        account.auth_user.refresh_from_db()
+        self.assertTrue(account.auth_user.check_password("Control-password-92!"))
 
     def test_archive_reuse_email_and_restore_preserve_identity_and_audit(self):
         account = self.create_control_plane_account("archive-user")
@@ -538,7 +679,7 @@ class ControlPlaneAccountTests(TestCase):
     def test_archive_and_restore_require_administrator_and_post(self):
         account = self.create_control_plane_account("archive-permission")
         self.client.force_login(account.auth_user)
-        self.assertEqual(self.client.post(reverse("control_plane:account_archive", args=[account.pk])).status_code, 302)
+        self.assertEqual(self.client.post(reverse("control_plane:account_archive", args=[account.pk])).status_code, 403)
         self.client.force_login(self.admin)
         self.assertEqual(self.client.get(reverse("control_plane:account_archive", args=[account.pk])).status_code, 405)
         self.assertEqual(self.client.get(reverse("control_plane:account_restore", args=[account.pk])).status_code, 405)
@@ -775,7 +916,6 @@ class ControlPlaneAccountTests(TestCase):
             auth_user=operations_auth,
             username=account.username,
             email=account.email,
-            role=OperationsUser.Role.ADMIN,
         )
         self.assertEqual(effective_announcement_permissions(operations_auth), set())
         self.assertTrue(
@@ -825,7 +965,9 @@ class ControlPlaneAccountTests(TestCase):
             database_name="source",
             username="reader",
         )
-        UserSourceAccess.objects.create(user=account.auth_user, source=source, role=Role.ANALYST)
+        profile = ControlPlaneProfile.objects.create(name="Inactive source access")
+        ControlPlaneProfileMembership.objects.create(user=account, profile=profile)
+        ControlPlaneProfileSourceAccess.objects.create(profile=profile, source=source, role=Role.ANALYST)
         self.client.force_login(account.auth_user)
         self.assertEqual(effective_source_roles(account.auth_user), {source.pk: Role.ANALYST})
 
@@ -860,7 +1002,7 @@ class ControlPlaneAccountTests(TestCase):
         self.client.force_login(account.auth_user)
         data["announcement_permissions"] = [AnnouncementPermission.PUBLISH]
         response = self.client.post(url, data)
-        self.assertEqual(response.status_code, 302)
+        self.assertEqual(response.status_code, 403)
         profile.refresh_from_db()
         grant.refresh_from_db()
         self.assertEqual(profile.name, "Protected permissions")
@@ -881,7 +1023,9 @@ class ControlPlaneAccountTests(TestCase):
             reverse("control_plane:profile_edit", args=[profile.pk]),
         ):
             with self.subTest(route=route):
-                response = self.client.get(route)
+                response = self.client.get(
+                    route, {"q": permission.name} if route == reverse("control_plane:permission_list") else {},
+                )
                 self.assertContains(response, permission.name)
                 self.assertContains(response, permission.category)
                 self.assertContains(response, permission.description)
@@ -933,7 +1077,7 @@ class ControlPlaneAccountTests(TestCase):
         account = self.create_control_plane_account("profile-create-non-admin")
         self.client.force_login(account.auth_user)
         response = self.client.post(url, {"name": "Unauthorized", "is_active": "on"})
-        self.assertEqual(response.status_code, 302)
+        self.assertEqual(response.status_code, 403)
         self.assertFalse(ControlPlaneProfile.objects.filter(name="Unauthorized").exists())
 
     def test_inactive_catalogue_permission_is_not_selectable_or_effective(self):
@@ -968,7 +1112,7 @@ class ControlPlaneAccountTests(TestCase):
         )
         self.client.force_login(account.auth_user)
         self.assertEqual(
-            self.client.get(reverse("control_plane:permission_list")).status_code, 302
+            self.client.get(reverse("control_plane:permission_list")).status_code, 403
         )
 
     def test_dashboard_welcome_uses_app_identity(self):
@@ -983,11 +1127,11 @@ class ControlPlaneAccountTests(TestCase):
         account.save(update_fields=["first_name"])
         request.user = self.user_model.objects.get(pk=account.auth_user_id)
         self.assertIn("Welcome back, Welcome", render_to_string(template, request=request))
-        request.user = self.admin
+        request.user = self.user_model.objects.create_user(username="legacy-unlinked")
         self.assertIn(
-            "Welcome back, legacy-admin", render_to_string(template, request=request)
+            "Welcome back, legacy-unlinked", render_to_string(template, request=request)
         )
-        self.admin.first_name = "Legacy"
+        request.user.first_name = "Legacy"
         self.assertIn("Welcome back, Legacy", render_to_string(template, request=request))
 
     @patch("control_plane.management.commands.create_control_plane_user.getpass")
@@ -1017,25 +1161,15 @@ class ControlPlaneAccountTests(TestCase):
         self.assertFalse(account.auth_user.is_superuser)
 
     @patch("control_plane.management.commands.create_control_plane_user.getpass")
-    def test_create_command_can_grant_global_staff_access(self, getpass):
-        getpass.side_effect = ["Strong-staff-password-92!", "Strong-staff-password-92!"]
-
-        call_command(
-            "create_control_plane_user",
-            "--username",
-            "cli-control-admin",
-            "--email",
-            "admin@example.test",
-            "--first-name",
-            "Admin",
-            "--last-name",
-            "User",
-            "--staff",
-        )
-
-        account = ControlPlaneUser.objects.get(username="cli-control-admin")
-        self.assertTrue(account.auth_user.is_staff)
-        self.assertFalse(account.auth_user.is_superuser)
+    def test_create_command_rejects_staff_shortcut(self, getpass):
+        with self.assertRaises(CommandError):
+            call_command(
+                "create_control_plane_user", "--username", "cli-control-admin",
+                "--email", "admin@example.test", "--first-name", "Admin",
+                "--last-name", "User", "--staff",
+            )
+        getpass.assert_not_called()
+        self.assertFalse(ControlPlaneUser.objects.filter(username="cli-control-admin").exists())
 
     @patch("control_plane.management.commands.create_control_plane_user.getpass")
     def test_create_command_can_create_a_missing_empty_profile(self, getpass):
@@ -1111,6 +1245,7 @@ class ControlPlaneAccountTests(TestCase):
             source=source,
             role=Role.VIEWER,
         )
+        ControlPlaneProfilePermission.objects.create(profile=profile, permission_id="view_cdc")
         self.client.force_login(account.auth_user)
 
         response = self.client.get(reverse("control_plane:user_profile"))
@@ -1123,11 +1258,57 @@ class ControlPlaneAccountTests(TestCase):
 
 
 class PermissionCatalogueMigrationTests(TransactionTestCase):
+    def test_removing_legacy_source_grants_preserves_profile_access(self):
+        previous = [("control_plane", "0060_control_plane_permissions")]
+        current = [("control_plane", "0061_remove_legacy_source_grants")]
+        executor = MigrationExecutor(connection)
+        executor.migrate(previous)
+        try:
+            old_apps = executor.loader.project_state(previous).apps
+            user = old_apps.get_model("auth", "User").objects.create(username="migration-user")
+            source = old_apps.get_model("control_plane", "SourceProfile").objects.create(
+                name="Migration source", db_type=DbChoice.POSTGRESQL,
+                host="localhost", database_name="synthetic", username="reader",
+            )
+            account = old_apps.get_model("control_plane", "ControlPlaneUser").objects.create(
+                auth_user_id=user.pk, username="migration-user",
+            )
+            profile = old_apps.get_model("control_plane", "ControlPlaneProfile").objects.create(
+                name="Migration profile",
+            )
+            old_apps.get_model("control_plane", "ControlPlaneProfileMembership").objects.create(
+                user_id=account.pk, profile_id=profile.pk,
+            )
+            old_apps.get_model("control_plane", "ControlPlaneProfileSourceAccess").objects.create(
+                profile_id=profile.pk, source_id=source.pk, role=Role.ADMIN,
+            )
+            old_apps.get_model("control_plane", "UserSourceAccess").objects.create(
+                user_id=user.pk, source_id=source.pk, role=Role.VIEWER,
+            )
+
+            executor = MigrationExecutor(connection)
+            executor.migrate(current)
+            new_apps = executor.loader.project_state(current).apps
+            access = new_apps.get_model("control_plane", "ControlPlaneProfileSourceAccess")
+            self.assertEqual(access.objects.get(profile_id=profile.pk, source_id=source.pk).role, Role.ADMIN)
+            with self.assertRaises(LookupError):
+                new_apps.get_model("control_plane", "UserSourceAccess")
+            with self.assertRaises(LookupError):
+                new_apps.get_model("control_plane", "HistoricalUserSourceAccess")
+        finally:
+            executor = MigrationExecutor(connection)
+            executor.migrate(executor.loader.graph.leaf_nodes())
+
     def test_upgrade_preserves_existing_grants_and_history_without_automatic_grants(self):
         previous = [("control_plane", "0052_profile_announcement_permissions")]
         current = [("control_plane", "0055_archive_control_plane_users")]
         executor = MigrationExecutor(connection)
         try:
+            # 0060 only seeds rows; its irreversible operation has no schema to undo.
+            MigrationRecorder(connection).record_unapplied(
+                "control_plane", "0060_control_plane_permissions",
+            )
+            executor = MigrationExecutor(connection)
             executor.migrate(previous)
             old_apps = executor.loader.project_state(previous).apps
             profile = old_apps.get_model(

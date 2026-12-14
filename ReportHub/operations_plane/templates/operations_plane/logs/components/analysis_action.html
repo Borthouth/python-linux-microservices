@@ -1,0 +1,29 @@
+<section id="ai-analysis" data-ai-analysis {% if analysis %}data-status-url="{% url 'operations_plane:log_analysis_status' analysis.pk %}" data-status="{{ analysis.status }}"{% endif %} class="mt-7 rounded-2xl border border-slate-800 bg-slate-900/60 p-5 shadow-xl sm:p-7" aria-labelledby="analysis-title">
+    <div class="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
+        {% if operations_permissions.run_ai %}<form method="post" action="{% url 'operations_plane:analyze_logs' %}">{% endif %}
+        {% csrf_token %}
+        <input type="hidden" name="search_id" value="{{ search.pk }}">
+        {% for name, value in saved_result_filters.items %}<input type="hidden" name="{{ name }}" value="{{ value }}">{% endfor %}
+        <div>
+            <h2 id="analysis-title" class="text-lg font-semibold text-white">AI log analysis</h2>
+            <p class="mt-1 text-xs leading-5 text-slate-500">Analyze only saved events matching the applied saved-result filters, across all saved pages. This does not query ClickHouse.</p>
+            <p class="mt-2 break-words text-xs text-slate-400">Next run &mdash; <strong class="text-indigo-200">{% if saved_result_filters.q or saved_result_filters.severity or saved_result_filters.source %}Filtered saved events{% else %}Unfiltered saved events{% endif %}</strong> &middot; Text: {{ saved_result_filters.q|default:"All" }} &middot; Level: {{ saved_result_filters.severity|default:"All" }} &middot; Source: {{ saved_result_filters.source|default:"All" }}</p>
+        </div>
+        {% if operations_permissions.run_ai %}<button class="shrink-0 rounded-xl border px-4 py-2.5 text-sm font-semibold transition disabled:opacity-50 {% if analysis.status == 'COMPLETED' %}border-slate-700 bg-slate-800 text-slate-300 hover:bg-slate-700{% else %}border-amber-500/30 bg-amber-500/10 text-amber-200 hover:bg-amber-500/20{% endif %}" type="submit" {% if analysis.status == 'QUEUED' or analysis.status == 'RUNNING' %}disabled{% endif %}>{% if analysis.status == 'COMPLETED' %}Run a new analysis{% else %}Analyze saved results with AI{% endif %}</button></form>{% endif %}
+    </div>
+    <aside class="mt-4 rounded-xl border border-amber-500/20 bg-amber-500/5 p-4 text-xs leading-5 text-slate-300" aria-label="Analysis scope and limits">
+        <h3 class="font-semibold text-amber-200">Analysis scope and limits</h3>
+        <p class="mt-1">New analyses use only this entry's saved snapshot, across all its pages &mdash; not all logs in the original time range. Unfiltered means no additional saved-result filters; the original search filters still apply.</p>
+        <p class="mt-2">Up to {{ analysis_sample_limit }} matching events are sampled, prioritizing higher severity. Long messages and stack traces are shortened, and repeated excerpts are grouped. Even when every matching event is sampled, the AI does not read every full message.</p>
+        <p class="mt-2">Event counts are computed from all matching saved events. The AI summary uses excerpts and is not an exhaustive review or a verified diagnosis.</p>
+    </aside>
+    {% if analysis.status == 'COMPLETED' %}
+        <p data-ai-saved-notice class="mt-4 text-xs text-indigo-200">Previously completed analysis shown below; no new AI run was requested.</p>
+    {% endif %}
+    <p data-ai-feedback class="mt-4 text-sm text-amber-200" role="status" aria-live="polite"></p>
+    <details data-ai-result-disclosure class="mt-5 rounded-xl border border-slate-800 p-4" open>
+        <summary class="cursor-pointer text-sm font-semibold text-indigo-300">AI result &mdash; show / hide</summary>
+        <div data-ai-result>{% if analysis %}{% include "operations_plane/logs/components/analysis_result.html" %}{% else %}<p class="mt-3 text-xs text-slate-500">No analysis selected for these saved-result filters. Choose a saved run below or analyze the current selection.</p>{% endif %}</div>
+    </details>
+    <div data-ai-runs>{% include "operations_plane/logs/components/analysis_runs.html" %}</div>
+</section>

@@ -1,7 +1,7 @@
 <div class="max-w-7xl mx-auto px-6 py-8">
     <div class="mb-6">
         <div>
-            <h1 class="text-2xl font-extrabold text-white">All Report Runs</h1>
+            <h1 class="text-2xl font-extrabold text-white">Report Runs</h1>
             <p class="text-slate-400 text-xs mt-1">Search, filter, and review all past and active report generations.</p>
         </div>
     </div>
@@ -46,7 +46,7 @@
                                     </p>
                                 {% endif %}
                             {% endif %}
-                            {% if exec.artifact_reconciliation_available %}
+                            {% if can_reconcile_report_artifacts and exec.artifact_reconciliation_available %}
                                 <form method="post" action="{% url 'control_plane:report_artifact_reconcile' exec.pk exec.current_artifact_attempt_id %}" class="inline-block">
                                     {% csrf_token %}
                                     <button type="submit" class="text-amber-300 hover:text-amber-200 font-medium text-xs bg-amber-950/40 border border-amber-900/50 px-3.5 py-1.5 rounded-lg transition">

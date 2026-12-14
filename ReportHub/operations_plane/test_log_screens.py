@@ -12,7 +12,7 @@ from django.urls import reverse
 from django.utils import timezone
 
 from operations_plane.log_store import LOG_FIELDS, LogStoreUnavailable, recent_logs, search_logs
-from operations_plane.models import OperationsLogAnalysis, OperationsLogSearch, OperationsLogSources, OperationsUser
+from operations_plane.models import OperationsLogAnalysis, OperationsLogSearch, OperationsLogSources, OperationsProfile, OperationsUser
 from operations_plane.source_status import collection_status
 from operations_plane.tasks import (
     AI_OPTIONS, MAX_AI_PROMPT_BYTES, _filters_for, _sample_groups,
@@ -31,7 +31,8 @@ class LogScreenTests(TestCase):
         self.addCleanup(override.disable)
         self.user = get_user_model().objects.create_user(username=str(uuid4()))
         self.account = OperationsUser.objects.create(
-            auth_user=self.user, username='screen-support', role=OperationsUser.Role.SUPPORT,
+            auth_user=self.user, username='screen-support',
+            profile=OperationsProfile.objects.get(name='Support Staff'),
         )
         self.client.force_login(self.user)
         self.now = timezone.now()
@@ -215,7 +216,7 @@ class LogScreenTests(TestCase):
             detail + f'?analysis={analysis.pk}#ai-analysis', fetch_redirect_response=False,
         )
         other_user = get_user_model().objects.create_user(username=str(uuid4()))
-        other = OperationsUser.objects.create(auth_user=other_user, username='other-screen')
+        other = OperationsUser.objects.create(auth_user=other_user, username='other-screen', profile=OperationsProfile.objects.get(name='Support Staff'))
         self.client.force_login(other_user)
         self.assertEqual(self.client.get(status_url).status_code, 404)
         self.assertEqual(self.client.post(url, {'search_id': search.pk}, HTTP_ACCEPT='application/json').status_code, 404)
@@ -517,7 +518,7 @@ class LogScreenTests(TestCase):
             self.assertContains(self.client.post(url, {'confirm': 'yes'}, follow=True), 'still active')
             self.assertTrue(OperationsLogAnalysis.objects.filter(pk=analysis.pk).exists())
         other_user = get_user_model().objects.create_user(username=str(uuid4()))
-        OperationsUser.objects.create(auth_user=other_user, username='delete-other')
+        OperationsUser.objects.create(auth_user=other_user, username='delete-other', profile=OperationsProfile.objects.get(name='Support Staff'))
         self.client.force_login(other_user)
         self.assertEqual(self.client.post(url, {'confirm': 'yes'}).status_code, 404)
         self.client.logout()
@@ -563,7 +564,7 @@ class LogScreenTests(TestCase):
             range_end=self.now, status=OperationsLogSearch.Status.FAILED,
         )
         other_user = get_user_model().objects.create_user(username=str(uuid4()))
-        other = OperationsUser.objects.create(auth_user=other_user, username='history-other')
+        other = OperationsUser.objects.create(auth_user=other_user, username='history-other', profile=OperationsProfile.objects.get(name='Support Staff'))
         OperationsLogSearch.objects.create(
             requested_by=other, range_start=failed.range_start, range_end=self.now,
             text_filter='private history',

@@ -250,7 +250,7 @@ BREADCRUMB_REGISTRY = {
     ],
     "report_history": [
         {"name": "Dashboard", "url": "control_plane:dashboard"},
-        {"name": "All Report Runs", "url": ""},
+        {"name": "Report Runs", "url": ""},
     ],
     "cdc_rebuild_list": [
         {"name": "Dashboard", "url": "control_plane:dashboard"},
@@ -318,7 +318,7 @@ BREADCRUMB_REGISTRY = {
         {"name": "Dashboard", "url": "control_plane:dashboard"},
         {"name": "Dead Letter Queue", "url": ""},
     ],
-    "dlq_requeue": [
+    "dlq_retry": [
         {"name": "Dashboard", "url": "control_plane:dashboard"},
         {"name": "Dead Letter Queue", "url": "control_plane:dlq_list"},
         {"name": "Requeue Task", "url": ""},

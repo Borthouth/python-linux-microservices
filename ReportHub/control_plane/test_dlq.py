@@ -13,6 +13,7 @@ from control_plane.dlq import (
     track_task_completion,
 )
 from control_plane.models import (
+    ControlPlaneProfile, ControlPlaneProfileMembership, ControlPlaneProfilePermission, ControlPlaneUser,
     DeadLetterTask,
     DbChoice,
     SourceProfile,
@@ -27,9 +28,18 @@ from etl.tasks import test_source_connection_task as source_connection_task
 SOURCE_TASK = "etl.tasks.introspect_source_schema_task"
 
 
+def grant_permissions(user, *codes):
+    account = ControlPlaneUser.objects.create(auth_user=user, username=user.username)
+    profile = ControlPlaneProfile.objects.create(name=f"DLQ test {user.username}")
+    ControlPlaneProfileMembership.objects.create(user=account, profile=profile)
+    for code in codes:
+        ControlPlaneProfilePermission.objects.create(profile=profile, permission_id=code)
+
+
 class DeadLetterQueueTests(TestCase):
     def setUp(self):
         self.admin = get_user_model().objects.create_user(username="dlq-admin", is_staff=True)
+        grant_permissions(self.admin, "view_dashboard", "view_dlq", "retry_dlq")
         self.client.force_login(self.admin)
         self.source = SourceProfile.objects.create(
             name="DLQ source", db_type=DbChoice.POSTGRESQL, host="localhost",
@@ -162,10 +172,13 @@ class DeadLetterQueueTests(TestCase):
         self.record_failure()
         url = reverse("control_plane:dashboard")
         self.assertContains(self.client.get(url), "Source failed")
-        self.client.force_login(get_user_model().objects.create_user(username="dlq-viewer"))
+        viewer = get_user_model().objects.create_user(username="dlq-viewer")
+        grant_permissions(viewer, "view_dashboard")
+        self.client.force_login(viewer)
         response = self.client.get(url)
         self.assertNotContains(response, "Source failed")
-        self.assertContains(response, "Details available to administrators.")
+        self.assertNotContains(response, "Dead Letter Queue (DLQ)")
+        self.assertEqual(response.context["dlq_tasks"], [])
 
     def test_report_without_execution_does_not_offer_retry(self):
         DeadLetterTask.objects.create(
@@ -185,7 +198,7 @@ class DeadLetterQueueTests(TestCase):
         self.assertEqual(csrf_client.post(url).status_code, 403)
         normal_user = get_user_model().objects.create_user(username="dlq-user")
         self.client.force_login(normal_user)
-        self.assertEqual(self.client.post(url).status_code, 302)
+        self.assertEqual(self.client.post(url).status_code, 403)
         self.client.force_login(self.admin)
         for active, status in ((False, SyncStatus.FAILED), (True, SyncStatus.RUNNING)):
             self.source.is_active = active

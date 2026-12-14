@@ -5,16 +5,42 @@ from control_plane.models import TimeStampedAuditedModel
 from otel.source_policy import default_sources
 
 
+class OperationsPermission(models.Model):
+    code = models.CharField(max_length=100, unique=True)
+    name = models.CharField(max_length=150)
+
+    class Meta:
+        ordering = ['name']
+
+    def __str__(self):
+        return self.name
+
+
+class OperationsProfile(TimeStampedAuditedModel):
+    name = models.CharField(max_length=150, unique=True)
+    permissions = models.ManyToManyField(OperationsPermission, blank=True, related_name='profiles')
+
+    class Meta:
+        ordering = ['name']
+
+    def __str__(self):
+        return self.name
+
+
+class OperationsProfilePermissionAudit(models.Model):
+    profile = models.ForeignKey(OperationsProfile, null=True, on_delete=models.SET_NULL, related_name='permission_audits')
+    profile_name = models.CharField(max_length=150)
+    permission_codes = models.JSONField(default=list)
+    actor = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, on_delete=models.SET_NULL)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+
 class OperationsLogSources(TimeStampedAuditedModel):
     enabled_sources = models.JSONField(default=default_sources)
     revision = models.UUIDField()
 
 
 class OperationsUser(TimeStampedAuditedModel):
-    class Role(models.TextChoices):
-        ADMIN = 'ADMIN', 'Operations Admin'
-        SUPPORT = 'SUPPORT', 'Support Staff'
-
     auth_user = models.OneToOneField(
         settings.AUTH_USER_MODEL,
         on_delete=models.CASCADE,
@@ -24,8 +50,11 @@ class OperationsUser(TimeStampedAuditedModel):
     email = models.EmailField(blank=True, default='')
     first_name = models.CharField(max_length=150, blank=True, default='')
     last_name = models.CharField(max_length=150, blank=True, default='')
-    role = models.CharField(max_length=10, choices=Role.choices, default=Role.SUPPORT)
     is_active = models.BooleanField(default=True)
+    profile = models.ForeignKey(
+        OperationsProfile, null=True, blank=True, on_delete=models.PROTECT,
+        related_name='users',
+    )
 
     class Meta:
         ordering = ['username']
@@ -38,6 +67,12 @@ class OperationsUser(TimeStampedAuditedModel):
     @property
     def full_name(self):
         return f'{self.first_name} {self.last_name}'.strip() or self.username
+
+    def has_permission(self, permission):
+        return bool(
+            self.is_active and self.auth_user.is_active and self.profile_id
+            and any(p.code == permission for p in self.profile.permissions.all())
+        )
 
 
 class OperationsWidgetPreference(models.Model):

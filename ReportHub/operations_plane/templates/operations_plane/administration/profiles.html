@@ -1,0 +1,12 @@
+{% extends "operations_plane/base.html" %}
+{% block content %}
+<h1 class="mb-4 text-3xl font-bold">Operations profiles</h1>
+<p class="mb-4 text-sm text-slate-400">Changes apply to every account using a profile. You can only grant permissions you possess.</p>
+<a href="{% url 'operations_plane:profile_create' %}" class="text-indigo-300">Create profile</a>
+<ul class="mt-4 divide-y divide-slate-700">
+{% for profile in profiles %}
+<li class="flex items-center gap-4 py-3">{% if profile.can_manage %}<a class="text-indigo-300" href="{% url 'operations_plane:profile_edit' profile.pk %}">{{ profile.name }}</a>
+<form method="post" action="{% url 'operations_plane:profile_delete' profile.pk %}">{% csrf_token %}<button type="submit" class="text-rose-300">Delete unassigned profile</button></form>{% else %}{{ profile.name }}{% endif %}</li>
+{% empty %}<li>No profiles.</li>{% endfor %}
+</ul>
+{% endblock %}

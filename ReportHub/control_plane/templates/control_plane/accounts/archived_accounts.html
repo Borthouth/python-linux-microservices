@@ -21,9 +21,9 @@
                         <td class="py-3 px-3 text-slate-300">{{ account.email }}</td>
                         <td class="py-3 px-3 text-slate-400">{{ account.archived_at|date:"M j, Y H:i" }}</td>
                         <td class="py-3 px-3 text-right">
-                            <form method="post" action="{% url 'control_plane:account_restore' account.pk %}">
+                            {% if 'manage_accounts' in control_permissions %}<form method="post" action="{% url 'control_plane:account_restore' account.pk %}">
                                 {% csrf_token %}<button type="submit" class="px-3 py-1.5 bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-400 border border-emerald-500/20 rounded-lg text-xs font-medium">Restore</button>
-                            </form>
+                            </form>{% endif %}
                         </td>
                     </tr>
                     {% empty %}

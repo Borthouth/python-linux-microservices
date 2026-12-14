@@ -6,8 +6,10 @@ from django.contrib.auth.decorators import login_required
 from django.core.paginator import Paginator
 from django.contrib.auth import get_user_model
 from control_plane.models import PipelineAutomationAuditLog
+from control_plane.access import profile_permission_required
 
 @login_required
+@profile_permission_required("view_audit")
 def audit_log_view(request):
     q = request.GET.get('q', '').strip()
     action_type = request.GET.get('action', '').strip()
@@ -101,12 +103,7 @@ def audit_log_view(request):
                 changes = {"status": {"from": None, "to": "Historical entry"}}
             
         # Separate primary record identifier from context details
-        if model_name == 'UserSourceAccess':
-            record_name = str(getattr(entry, 'user', 'User'))
-            source_str = str(getattr(entry, 'source', 'Source'))
-            role_str = str(getattr(entry, 'role', 'Viewer'))
-            context_label = f"→ {source_str} ({role_str})"
-        elif model_name == 'SourceProfile':
+        if model_name == 'SourceProfile':
             record_name = getattr(entry, 'name', 'Unnamed Source')
             context_label = getattr(entry, 'db_type', 'DATABASE')
         elif model_name == 'User':

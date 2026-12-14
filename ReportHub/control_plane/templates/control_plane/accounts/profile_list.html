@@ -11,7 +11,7 @@
         </div>
         <div class="flex flex-wrap items-center gap-3">
             <a href="{% url 'control_plane:permission_list' %}" class="px-4 py-2.5 bg-slate-800 hover:bg-slate-700 text-slate-300 text-sm font-medium rounded-xl border border-slate-700 transition-all">Permission catalogue</a>
-            <a href="{% url 'control_plane:profile_create' %}" class="px-4 py-2.5 bg-indigo-600 hover:bg-indigo-500 text-white text-sm font-medium rounded-xl shadow-lg shadow-indigo-600/20 transition-all">Add Access Profile</a>
+            {% if 'manage_accounts' in control_permissions %}<a href="{% url 'control_plane:profile_create' %}" class="px-4 py-2.5 bg-indigo-600 hover:bg-indigo-500 text-white text-sm font-medium rounded-xl shadow-lg shadow-indigo-600/20 transition-all">Add Access Profile</a>{% endif %}
         </div>
     </div>
     {% url 'control_plane:profile_list' as search_action_url %}
@@ -42,7 +42,7 @@
                             {% endif %}
                         </td>
                         <td class="py-3.5 px-4 text-right">
-                            <a href="{% url 'control_plane:profile_edit' profile.pk %}" class="inline-flex px-3 py-1.5 bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-medium rounded-lg border border-slate-700 transition-all">Edit</a>
+                            {% if 'manage_accounts' in control_permissions %}<a href="{% url 'control_plane:profile_edit' profile.pk %}" class="inline-flex px-3 py-1.5 bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-medium rounded-lg border border-slate-700 transition-all">Edit</a>{% endif %}
                         </td>
                     </tr>
                     {% empty %}

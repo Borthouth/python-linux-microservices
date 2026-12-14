@@ -10,7 +10,11 @@ from django.urls import reverse
 from kombu.exceptions import OperationalError
 import paramiko
 
-from control_plane.models import ControlPlaneUser, SourceField, SourceProfile, SourceTable, TransferDestination
+from control_plane.models import (
+    ControlPlanePermission, ControlPlaneProfile, ControlPlaneProfileMembership,
+    ControlPlaneProfilePermission, ControlPlaneUser, SourceField, SourceProfile,
+    SourceTable, TransferDestination,
+)
 from reports.delivery import (
     DeliveryError, deliver_report_file_task, destination_signature,
     queue_delivery, queue_report_deliveries,
@@ -23,6 +27,12 @@ from reports.tasks import execute_report_task
 class ReportDeliveryTests(TestCase):
     def setUp(self):
         self.user = get_user_model().objects.create_user(username="delivery-admin", is_staff=True)
+        account = ControlPlaneUser.objects.create(auth_user=self.user, username="delivery-admin")
+        profile = ControlPlaneProfile.objects.create(name="Report delivery management")
+        ControlPlaneProfileMembership.objects.create(user=account, profile=profile)
+        ControlPlaneProfilePermission.objects.create(
+            profile=profile, permission=ControlPlanePermission.objects.get(pk="manage_reports"),
+        )
         self.client.force_login(self.user)
         source = SourceProfile.objects.create(
             name="Delivery source", host="localhost", port=5432,

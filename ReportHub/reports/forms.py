@@ -1,6 +1,7 @@
 import json
 from django import forms
 from django.db.models import Q
+from control_plane.access import has_profile_permission
 from .models import ReportDefinition, ReportProfileRecipient, ReportUserRecipient
 from control_plane.models import ControlPlaneProfile, ControlPlaneUser, SourceProfile, SourceTable, TransferDestination
 
@@ -103,7 +104,7 @@ class ReportDefinitionForm(forms.ModelForm):
         self.fields["transfer_destinations"].queryset = TransferDestination.objects.filter(
             destinations
         ).distinct().defer("password", "private_key", "private_key_passphrase")
-        if self.user is not None and not (self.user.is_active and self.user.is_staff):
+        if self.user is not None and not has_profile_permission(self.user, "manage_reports"):
             self.fields["transfer_destinations"].queryset = TransferDestination.objects.none()
         
         # Pre-populate JSON inputs if instance exists
@@ -159,8 +160,8 @@ class ReportDefinitionForm(forms.ModelForm):
         ):
             self.add_error("user_recipients", "Select at least one user or profile for email delivery.")
         if cleaned_data.get("is_file_delivery_active"):
-            if self.user is not None and not (self.user.is_active and self.user.is_staff):
-                self.add_error("is_file_delivery_active", "Only staff can configure file delivery.")
+            if self.user is not None and not has_profile_permission(self.user, "manage_reports"):
+                self.add_error("is_file_delivery_active", "Report management permission is required to configure file delivery.")
             destinations = cleaned_data.get("transfer_destinations")
             if not destinations:
                 self.add_error("transfer_destinations", "Select at least one active transfer destination.")

@@ -4,10 +4,10 @@
             <h1 class="text-3xl font-extrabold tracking-tight text-white mb-2">Transfer Destinations</h1>
             <p class="text-slate-400 text-sm">Configure SFTP destinations for automated report file delivery. Enable transfers on each report.</p>
         </div>
-        <a href="{% url 'control_plane:transfer_destination_create' %}" class="px-4 py-2.5 bg-indigo-600 hover:bg-indigo-500 text-white text-sm font-medium rounded-xl shadow-lg shadow-indigo-600/20 transition-all flex items-center justify-center space-x-2 shrink-0">
+        {% if 'manage_integrations' in control_permissions %}<a href="{% url 'control_plane:transfer_destination_create' %}" class="px-4 py-2.5 bg-indigo-600 hover:bg-indigo-500 text-white text-sm font-medium rounded-xl shadow-lg shadow-indigo-600/20 transition-all flex items-center justify-center space-x-2 shrink-0">
             <span aria-hidden="true">&#10133;</span>
             <span>Add SFTP Destination</span>
-        </a>
+        </a>{% endif %}
     </div>
 
     {% url 'control_plane:transfer_destination_list' as search_action_url %}
@@ -47,6 +47,7 @@
                         </td>
                         <td class="py-3.5 px-4 text-right">
                             <div class="inline-flex items-center space-x-1.5 justify-end">
+                                {% if 'manage_integrations' in control_permissions %}
                                 <form action="{% url 'control_plane:transfer_destination_test' destination.pk %}" method="post" class="inline-flex">
                                     {% csrf_token %}
                                     <button type="submit" class="px-3 py-1.5 bg-sky-500/10 hover:bg-sky-500/20 text-sky-400 border border-sky-500/20 text-xs font-medium rounded-lg transition-all" title="Test host key, authentication and remote directory without writing files">Test</button>
@@ -57,6 +58,7 @@
                                 </form>
                                 <a href="{% url 'control_plane:transfer_destination_edit' destination.pk %}" aria-label="Edit {{ destination.name }}" class="px-3 py-1.5 bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-medium rounded-lg border border-slate-700 transition-all">Edit</a>
                                 <a href="{% url 'control_plane:transfer_destination_delete' destination.pk %}" aria-label="Delete {{ destination.name }}" class="px-3 py-1.5 bg-red-500/10 hover:bg-red-500/20 text-red-400 text-xs font-medium rounded-lg border border-red-500/20 transition-all">Delete</a>
+                                {% endif %}
                             </div>
                         </td>
                     </tr>

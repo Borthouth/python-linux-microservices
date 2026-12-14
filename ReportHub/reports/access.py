@@ -1,9 +1,30 @@
-from control_plane.models import ControlPlaneUser
+from django.db.models import Exists, OuterRef
+
+from control_plane.models import ControlPlaneProfileSourceAccess, ControlPlaneUser, Role
 from reports.models import ReportProfileRecipient, ReportUserRecipient
+
+
+def profile_source_grants(account):
+    return ControlPlaneProfileSourceAccess.objects.filter(
+        profile__memberships__user=account,
+        profile__is_active=True,
+        role__in=Role.values,
+        created_at__isnull=False,
+        profile__memberships__created_at__isnull=False,
+    )
 
 
 def report_access_start(report, account):
     if not account or not account.is_active or account.archived_at or not account.auth_user.is_active:
+        return None
+
+    source_starts = [
+        max(grant, membership)
+        for grant, membership in profile_source_grants(account).filter(
+            source_id=report.source_id,
+        ).values_list("created_at", "profile__memberships__created_at")
+    ]
+    if not source_starts:
         return None
 
     starts = list(ReportUserRecipient.objects.filter(
@@ -17,7 +38,34 @@ def report_access_start(report, account):
         profile__memberships__created_at__isnull=False,
     ).values_list("created_at", "profile__memberships__created_at")
     starts.extend(max(grant, membership) for grant, membership in memberships)
-    return min(starts) if starts else None
+    return max(min(starts), min(source_starts)) if starts else None
+
+
+def filter_authorized_executions(executions, account):
+    if not account or not account.is_active or account.archived_at or not account.auth_user.is_active:
+        return executions.none()
+
+    source_grants = profile_source_grants(account).filter(
+        source_id=OuterRef("report__source_id"),
+        created_at__lte=OuterRef("created_at"),
+        profile__memberships__user=account,
+        profile__memberships__created_at__lte=OuterRef("created_at"),
+    )
+    user_grants = ReportUserRecipient.objects.filter(
+        user=account, report_id=OuterRef("report_id"),
+        created_at__lte=OuterRef("created_at"),
+    )
+    profile_grants = ReportProfileRecipient.objects.filter(
+        report_id=OuterRef("report_id"),
+        profile__is_active=True,
+        profile__memberships__user=account,
+        created_at__lte=OuterRef("created_at"),
+        profile__memberships__created_at__lte=OuterRef("created_at"),
+    )
+    return executions.filter(
+        Exists(source_grants),
+        Exists(user_grants) | Exists(profile_grants),
+    )
 
 
 def report_recipient_accounts(report):

@@ -336,7 +336,7 @@
                     </div>
                 </section>
 
-                {% if request.user.is_staff %}
+                {% if form.user %}
                 <section class="rounded-xl border border-slate-800 bg-slate-900/50 p-4 space-y-3"
                          x-data="{ destinationSearch: '' }">
                     <div class="flex flex-wrap justify-between items-center gap-3">

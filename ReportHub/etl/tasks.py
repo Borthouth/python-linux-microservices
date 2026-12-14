@@ -859,7 +859,10 @@ def _ingest_source_to_clickhouse_batch(
     logger = get_etl_logger()
     task_id = task.request.id
     query_id = f"etl_task_{task_id}"
-    set_task_progress(task_id, percentage=0, status="RUNNING", current_table=INITIALIZING_INGESTION)
+    set_task_progress(
+        task_id, percentage=0, status="RUNNING",
+        current_table=INITIALIZING_INGESTION, source_id=source_pk,
+    )
 
     if batch_size is None:
         batch_size = getattr(settings, 'DEFAULT_ETL_BATCH_SIZE', 10000)
@@ -1270,7 +1273,7 @@ def _ingest_source_to_clickhouse_batch(
             and table.primary_key_fields
         ):
             last_key_values = [
-                serialize_source_key(chunk.iloc[-1][key])
+                serialize_source_key(chunk[key].iloc[-1])
                 for key in table.primary_key_fields
             ]
 

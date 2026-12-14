@@ -30,9 +30,9 @@ ingestion state, and CDC coordination metadata.
 ClickHouse is the analytical warehouse. It stores reflected source tables,
 versioned CDC tables, report query results, and Operations log rows.
 
-The polyglot databases in `tests/docker-compose.test.yml` are source fixtures
-only. They provide disposable data for ingestion and reporting. They are not
-warehouse databases and are not a substitute for PostgreSQL or ClickHouse.
+The polyglot databases in `tests/docker-compose.test.yml` are prefilled source
+fixtures for ingestion and reporting. Their volumes persist until reset. They
+are not warehouse databases or a substitute for PostgreSQL or ClickHouse.
 
 Host/test database matrix:
 
@@ -66,7 +66,8 @@ Do not rely on Django admin for user workflows.
 
 `operations_plane/` is a separate realm and account model. It owns operational
 log search, source/log health views, AI-assisted log analysis, saved results,
-and Operations user management.
+and Operations account authentication. Operations accounts use configurable
+profiles backed by an Operations permission catalogue.
 
 Keep Control Plane and Operations Plane accounts, routes, permissions, and
 auditing separate. Operations log data is read from ClickHouse
@@ -170,50 +171,59 @@ cd /home/GitHub/ReportHub
 ./reporthub-stack.sh start
 ```
 
-Stop it:
+When the user requests shutdown, check active and reserved Celery tasks before
+stopping anything. Allow active work to finish; do not interrupt it silently.
+Stop the main stack first, preserving containers and volumes:
 
 ```bash
 ./reporthub-stack.sh stop
 ```
 
-Start the disposable source, email, and SFTP fixtures:
+Start the source, email, and SFTP fixtures:
 
 ```bash
 ./tests/start_test_dbs.sh --start
 ```
 
-Stop fixtures without deleting volumes:
+Stop ScanHub separately, then stop the fixture stack (including SFTP and
+Mailpit) without deleting containers or volumes:
 
 ```bash
+./scanhub-antivirus.sh stop
 ./tests/start_test_dbs.sh --stop
 ```
 
-Reset fixtures and erase test volumes:
+Check `docker ps` and address any remaining in-scope containers. Stopping CDC
+pauses change capture; confirm that source logs will remain available until
+connectors catch up after restart. Never prune images, containers, or volumes
+as part of shutdown. If VM shutdown was explicitly requested, issue it only
+after service shutdown succeeds; use `sudo -A` if sudo is required.
 
-```bash
-./tests/start_test_dbs.sh --reset
-```
-
-Do not reset shared volumes or persistent application data as a test shortcut.
+For restart, run `./tests/start_test_dbs.sh --start` before the main stack if
+sources depend on the fixtures. It prepares and starts SFTP too; use
+`./tests/start_test_sftp.sh` for SFTP alone. `./reporthub-stack.sh start`
+starts ScanHub when its project exists. Never use `--reset` without explicit
+approval: it erases fixture volumes.
 
 ## Browser login URLs
 
 For the local shared browser:
 
-- Control Plane: `http://localhost:8000/control-plane/login/`
-- Operations Plane: `http://localhost:8000/operations/login/`
+- Control Plane: `http://ubuntu-vm:8000/control-plane/login/`
+- Operations Plane: `http://ubuntu-vm:8000/operations/login/`
 
-When `OPERATIONS_HOST` is configured, Operations uses that host instead. For
-example, with `OPERATIONS_HOST=operations.localhost`, open:
-`http://operations.localhost:8000/login/`.
+When `OPERATIONS_HOST` is configured, Operations uses that host instead and
+its login path is `/login/`.
 
 ## Test commands
 
-Run Django tests inside the app container:
+Run Django tests inside the app container with a unique test database name.
+Never use the default fixed test database in a shared environment: Django can
+delete it. Replace the example label as needed:
 
 ```bash
-docker compose -f docker-compose.yml -f docker-compose.cdc.yml exec -T \
-  app python manage.py test <test-labels> --noinput
+docker compose -f docker-compose.yml -f docker-compose.cdc.yml exec -T app \
+  python -c 'import os, uuid; os.environ.setdefault("DJANGO_SETTINGS_MODULE", "config.settings"); import django; django.setup(); from django.db import connections; from django.core.management import call_command; connections["default"].settings_dict["TEST"]["NAME"] = "test_reporthub_" + uuid.uuid4().hex; call_command("test", "control_plane.test_accounts", interactive=False)'
 ```
 
 Check migrations:

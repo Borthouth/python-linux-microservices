@@ -29,6 +29,11 @@ from control_plane.models import (
     CdcToBatchTableCheckpoint,
     CdcToBatchTransition,
     ControlPlaneUser,
+    ControlPlaneProfile,
+    ControlPlaneProfileMembership,
+    ControlPlaneProfilePermission,
+    ControlPlaneProfileSourceAccess,
+    ControlPlanePermission,
     DbChoice,
     IngestionMode,
     PipelineAutomationAuditLog,
@@ -38,7 +43,6 @@ from control_plane.models import (
     SourceTable,
     SyncStatus,
     TransferDestination,
-    UserSourceAccess,
     WarehouseDatasetMapping,
     UserWidgetPreference,
 )
@@ -51,6 +55,21 @@ from etl.tasks import stage_cdc_to_batch_transition_task
 from reports.models import EmailAuditLog, ReportDefinition, ReportExecution
 from reports.progress import REPORT_RUNNING_STEPS, ReportProgress
 from reports.sftp import DeliveryError
+
+
+def grant_test_access(user, *, sources=(), codes=None, role=Role.ADMIN):
+    account, _ = ControlPlaneUser.objects.get_or_create(
+        auth_user=user, defaults={"username": user.username},
+    )
+    profile = ControlPlaneProfile.objects.create(name=f"Test access {uuid4().hex}")
+    ControlPlaneProfileMembership.objects.create(user=account, profile=profile)
+    if codes is None:
+        codes = ControlPlanePermission.objects.filter(is_active=True).values_list("code", flat=True)
+    for code in codes:
+        ControlPlaneProfilePermission.objects.create(profile=profile, permission_id=code)
+    for source in sources:
+        ControlPlaneProfileSourceAccess.objects.create(profile=profile, source=source, role=role)
+    return profile
 
 
 class BreadcrumbRouteTests(SimpleTestCase):
@@ -77,6 +96,7 @@ class NavbarNavigationTests(TestCase):
             username="navigation-admin",
             is_staff=True,
         )
+        grant_test_access(admin)
         self.client.force_login(admin)
 
     def test_admin_navigation_is_split_into_linked_groups(self):
@@ -122,10 +142,12 @@ class NavbarNavigationTests(TestCase):
 
     def test_user_without_source_access_has_no_cdc_menu(self):
         user = get_user_model().objects.create_user(username="navigation-no-access")
+        grant_test_access(user, codes=["view_dashboard"])
         self.client.force_login(user)
 
-        response = self.client.get(reverse("control_plane:cdc_rebuild_list"))
+        response = self.client.get(reverse("control_plane:dashboard"))
         self.assertNotContains(response, "<span>CDC</span>")
+        self.assertEqual(self.client.get(reverse("control_plane:cdc_rebuild_list")).status_code, 403)
 
     def test_staff_cdc_pages_activate_cdc_menu(self):
         for route in ("cdc_failure_history", "cdc_cleanup_list"):
@@ -154,6 +176,7 @@ class SourceConnectionPollingTests(TestCase):
             database_name="test_db",
             username="test_user",
         )
+        grant_test_access(admin, sources=[self.source])
 
     def test_list_and_status_poll_once_only_while_running(self):
         status_url = reverse("control_plane:source_status", args=[self.source.pk])
@@ -191,6 +214,7 @@ class MongoTopologyCheckViewTests(TestCase):
             host="mongo", port=27017, database_name="analytics", username="user",
             mongodb_connection_string=self.uri,
         )
+        grant_test_access(self.admin, sources=[self.source])
         self.check_url = reverse("control_plane:source_mongodb_topology_check", args=[self.source.pk])
         self.edit_url = reverse("control_plane:source_edit", args=[self.source.pk])
 
@@ -258,7 +282,7 @@ class MongoTopologyCheckViewTests(TestCase):
         csrf_client.force_login(self.admin)
         self.assertEqual(csrf_client.post(self.check_url).status_code, 403)
         self.client.force_login(self.viewer)
-        self.assertEqual(self.client.post(self.check_url).status_code, 302)
+        self.assertEqual(self.client.post(self.check_url).status_code, 403)
         self.client.force_login(self.admin)
         self.source.db_type = DbChoice.POSTGRESQL
         self.source.save(update_fields=["db_type"])
@@ -269,6 +293,7 @@ class MongoTopologyCheckViewTests(TestCase):
 class AuditSearchTests(TestCase):
     def setUp(self):
         self.user = get_user_model().objects.create_user(username="audit-tester", is_staff=True)
+        grant_test_access(self.user, codes=["view_audit"])
         self.client.force_login(self.user)
         self.url = reverse("control_plane:audit_log")
 
@@ -307,6 +332,7 @@ class TransferDestinationTests(TestCase):
         cls.admin = get_user_model().objects.create_user(
             username="transfer-admin", is_staff=True
         )
+        grant_test_access(cls.admin, codes=["view_integrations", "manage_integrations", "view_audit"])
         key = ed25519.Ed25519PrivateKey.generate()
         cls.key_text = key.private_bytes(
             serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
@@ -371,8 +397,11 @@ class TransferDestinationTests(TestCase):
                 for method in ("get", "post"):
                     with self.subTest(user=user, url=url, method=method):
                         response = getattr(self.client, method)(url, self.destination_data(name="Forbidden"))
-                        self.assertEqual(response.status_code, 302)
-                        self.assertTrue(response.url.startswith(reverse("control_plane:login")))
+                        if user is None or not user.is_active:
+                            self.assertEqual(response.status_code, 302)
+                            self.assertTrue(response.url.startswith(reverse("control_plane:login")))
+                        else:
+                            self.assertEqual(response.status_code, 403)
         self.assertEqual(TransferDestination.objects.count(), 1)
         destination.refresh_from_db()
         self.assertEqual(destination.name, "Synthetic SFTP target")
@@ -898,6 +927,7 @@ class CdcToBatchSourceStatusTests(TestCase):
             host="localhost", port=5432, database_name="test_db",
             username="test_user", ingestion_mode=IngestionMode.CDC,
         )
+        grant_test_access(self.admin, sources=[self.source])
         self.table = SourceTable.objects.create(
             source=self.source, schema_name="public", table_name="events",
             primary_key_fields=["id"], cdc_managed=True,
@@ -922,7 +952,7 @@ class CdcToBatchSourceStatusTests(TestCase):
         )
         for name, method in (
             ("source_edit", self.client.post),
-            ("source_toggle_active", self.client.get),
+            ("source_toggle_active", self.client.post),
             ("source_delete", self.client.post),
         ):
             with self.subTest(name=name):
@@ -1168,7 +1198,7 @@ class CdcToBatchSourceStatusTests(TestCase):
         self.client.force_login(self.viewer)
         self.assertEqual(
             self.client.post(self.staging_url, {"action": "start", "confirm": "yes"}).status_code,
-            302,
+            403,
         )
         self.assertFalse(CdcToBatchTransition.objects.exists())
         enqueue.assert_not_called()
@@ -1330,13 +1360,13 @@ class CdcToBatchSourceStatusTests(TestCase):
 
     def test_status_requires_admin_and_existing_source(self):
         self.client.force_login(self.viewer)
-        self.assertEqual(self.client.get(self.url).status_code, 302)
+        self.assertEqual(self.client.get(self.url).status_code, 403)
         self.client.logout()
         self.assertEqual(self.client.get(self.url).status_code, 302)
         self.client.force_login(self.admin)
         self.assertEqual(
             self.client.get(reverse("control_plane:source_cdc_to_batch_status", args=[999999])).status_code,
-            404,
+            403,
         )
 
 
@@ -1349,6 +1379,7 @@ class CdcToBatchCancellationConcurrencyTests(TransactionTestCase):
             host="localhost", port=5432, database_name="test_db",
             username="test_user", ingestion_mode=IngestionMode.CDC,
         )
+        grant_test_access(admin, sources=[source])
         table = SourceTable.objects.create(
             source=source, schema_name="public", table_name="events"
         )
@@ -1397,6 +1428,7 @@ class CdcTableRebuildAdminTests(TestCase):
             username="test_user",
             ingestion_mode=IngestionMode.CDC,
         )
+        grant_test_access(user, sources=[self.source])
         self.table = SourceTable.objects.create(
             source=self.source,
             schema_name="public",
@@ -1424,6 +1456,7 @@ class CdcRebuildStartViewTests(TestCase):
             username="test_user",
             ingestion_mode=IngestionMode.CDC,
         )
+        grant_test_access(self.admin, sources=[self.source])
         self.table = SourceTable.objects.create(
             source=self.source,
             schema_name="public",
@@ -1548,10 +1581,8 @@ class CdcRebuildStartViewTests(TestCase):
         source_admin = get_user_model().objects.create_user(
             username="cdc-start-source-admin"
         )
-        UserSourceAccess.objects.create(
-            user=source_admin,
-            source=self.source,
-            role=Role.ADMIN,
+        grant_test_access(
+            source_admin, sources=[self.source], codes=["view_cdc", "run_cdc_rebuild"],
         )
         self.client.force_login(source_admin)
         response = self.client.get(
@@ -1577,10 +1608,8 @@ class CdcRebuildStartViewTests(TestCase):
         )
 
         viewer = get_user_model().objects.create_user(username="cdc-start-viewer")
-        UserSourceAccess.objects.create(
-            user=viewer,
-            source=self.source,
-            role=Role.VIEWER,
+        grant_test_access(
+            viewer, sources=[self.source], codes=["view_cdc", "run_cdc_rebuild"], role=Role.VIEWER,
         )
         self.client.force_login(viewer)
         self.assertEqual(self.client.get(self.url).status_code, 404)
@@ -1618,11 +1647,16 @@ class CdcRebuildMonitorTests(TestCase):
         self.tables_url = reverse("control_plane:cdc_rebuild_source_tables", args=[self.source.pk])
         self.url = reverse("control_plane:cdc_rebuild_table_history", args=[self.table.pk])
 
+    def login_admin(self, user):
+        profile = grant_test_access(user, sources=[self.source])
+        self.client.force_login(user)
+        return profile
+
     def test_staff_monitor_shows_rebuild_attention_and_resume_action(self):
         admin = get_user_model().objects.create_user(
             username="rebuild-monitor-staff", is_staff=True
         )
-        self.client.force_login(admin)
+        self.login_admin(admin)
 
         response = self.client.get(self.url)
         self.assertContains(response, self.source.name)
@@ -1638,7 +1672,7 @@ class CdcRebuildMonitorTests(TestCase):
         admin = get_user_model().objects.create_user(
             username="rebuild-filter-staff", is_staff=True
         )
-        self.client.force_login(admin)
+        self.login_admin(admin)
         failed = CdcTableRebuild.objects.create(
             source_table=self.table,
             connector_name="failed-monitor-generation",
@@ -1669,7 +1703,7 @@ class CdcRebuildMonitorTests(TestCase):
         admin = get_user_model().objects.create_user(
             username="rebuild-pagination-staff", is_staff=True
         )
-        self.client.force_login(admin)
+        self.login_admin(admin)
         for index in range(21):
             name = f"filtered-rebuild-{index}"
             CdcTableRebuild.objects.create(
@@ -1699,7 +1733,7 @@ class CdcRebuildMonitorTests(TestCase):
         admin = get_user_model().objects.create_user(
             username="rebuild-navigation-staff", is_staff=True
         )
-        self.client.force_login(admin)
+        self.login_admin(admin)
         historic = SourceTable.objects.create(
             source=self.source, schema_name="archive", table_name="historic",
             cdc_managed=False,
@@ -1740,8 +1774,7 @@ class CdcRebuildMonitorTests(TestCase):
         )
         SourceTable.objects.create(source=inactive, table_name="events", cdc_managed=True)
         viewer = get_user_model().objects.create_user(username="connection-filter-viewer")
-        for source in (self.source, inactive):
-            UserSourceAccess.objects.create(user=viewer, source=source, role=Role.VIEWER)
+        grant_test_access(viewer, sources=[self.source, inactive], codes=["view_cdc"], role=Role.VIEWER)
         self.client.force_login(viewer)
 
         response = self.client.get(self.sources_url)
@@ -1760,12 +1793,13 @@ class CdcRebuildMonitorTests(TestCase):
         admin = get_user_model().objects.create_user(
             username="rebuild-connection-pagination", is_staff=True
         )
-        self.client.force_login(admin)
+        profile = self.login_admin(admin)
         for index in range(20):
             source = SourceProfile.objects.create(
                 name=f"Monitored {index}", db_type=DbChoice.POSTGRESQL,
                 host="localhost", port=5432, database_name="test_db", username="test_user",
             )
+            ControlPlaneProfileSourceAccess.objects.create(profile=profile, source=source, role=Role.ADMIN)
             SourceTable.objects.create(
                 source=source, table_name="events", cdc_managed=True,
             )
@@ -1779,7 +1813,7 @@ class CdcRebuildMonitorTests(TestCase):
         admin = get_user_model().objects.create_user(
             username="rebuild-breadcrumb-admin", is_staff=True,
         )
-        self.client.force_login(admin)
+        self.login_admin(admin)
 
         response = self.client.get(self.tables_url)
         self.assertIn(
@@ -1800,7 +1834,7 @@ class CdcRebuildMonitorTests(TestCase):
         admin = get_user_model().objects.create_user(
             username="rebuild-navigation-admin", is_staff=True
         )
-        self.client.force_login(admin)
+        self.login_admin(admin)
         table = SourceTable.objects.create(
             source=self.source, schema_name="public", table_name="new_events",
             primary_key_fields=["id"], cdc_managed=True,
@@ -1822,7 +1856,7 @@ class CdcRebuildMonitorTests(TestCase):
         admin = get_user_model().objects.create_user(
             username="rebuild-action-order", is_staff=True
         )
-        self.client.force_login(admin)
+        self.login_admin(admin)
         table = SourceTable.objects.create(
             source=self.source, schema_name="public", table_name="ready",
             primary_key_fields=["id"], cdc_managed=True,
@@ -1860,9 +1894,7 @@ class CdcRebuildMonitorTests(TestCase):
             status=CdcTableRebuild.Status.CUTOVER_PENDING,
         )
         admin = get_user_model().objects.create_user(username="source-rebuild-admin")
-        UserSourceAccess.objects.create(
-            user=admin, source=self.source, role=Role.ADMIN
-        )
+        grant_test_access(admin, sources=[self.source], codes=["view_cdc", "run_cdc_rebuild"])
         self.client.force_login(admin)
 
         response = self.client.get(self.sources_url)
@@ -1897,9 +1929,7 @@ class CdcRebuildMonitorTests(TestCase):
 
     def test_viewer_can_monitor_but_cannot_resume(self):
         viewer = get_user_model().objects.create_user(username="source-rebuild-viewer")
-        UserSourceAccess.objects.create(
-            user=viewer, source=self.source, role=Role.VIEWER
-        )
+        grant_test_access(viewer, sources=[self.source], codes=["view_cdc", "run_cdc_rebuild"], role=Role.VIEWER)
         self.client.force_login(viewer)
 
         response = self.client.get(self.url)
@@ -1924,6 +1954,7 @@ class CdcRebuildMonitorTests(TestCase):
 
     def test_unassigned_user_cannot_view_or_resume_another_sources_rebuild(self):
         user = get_user_model().objects.create_user(username="unassigned-rebuild-user")
+        grant_test_access(user, codes=["view_cdc", "run_cdc_rebuild"])
         self.client.force_login(user)
 
         response = self.client.get(self.sources_url)
@@ -1941,7 +1972,7 @@ class CdcRebuildMonitorTests(TestCase):
         admin = get_user_model().objects.create_superuser(
             username="rebuild-monitor-superuser", password="test-password"
         )
-        self.client.force_login(admin)
+        self.login_admin(admin)
         self.rebuild.status = CdcTableRebuild.Status.SNAPSHOTTING
         self.rebuild.save(update_fields=["status"])
 
@@ -1967,7 +1998,7 @@ class WidgetPreferenceViewTests(SimpleTestCase):
         with patch(
             "control_plane.views.dashboard.UserWidgetPreference.objects.get_or_create",
             side_effect=RuntimeError("sensitive database details"),
-        ):
+        ), patch("control_plane.access.has_profile_permission", return_value=True):
             with self.assertLogs("control_plane.views.dashboard", level="ERROR"):
                 response = update_widget_preferences(request)
 
@@ -1988,6 +2019,7 @@ class PipelineAutomationMessageTests(TestCase):
         admin = get_user_model().objects.create_user(
             username="pipeline-action-admin", is_staff=True, is_superuser=True
         )
+        grant_test_access(admin)
         self.client.force_login(admin)
         task = PeriodicTask.objects.create(
             name="Actions pipeline",
@@ -2035,6 +2067,7 @@ class PipelineAutomationMessageTests(TestCase):
         admin = get_user_model().objects.create_user(
             username="pipeline-admin", is_staff=True, is_superuser=True
         )
+        grant_test_access(admin)
         self.client.force_login(admin)
         task = PeriodicTask.objects.create(
             name="Manual pipeline",
@@ -2042,7 +2075,7 @@ class PipelineAutomationMessageTests(TestCase):
             interval=IntervalSchedule.objects.create(every=1, period="hours"),
         )
         with patch("celery.current_app.send_task"):
-            response = self.client.get(
+            response = self.client.post(
                 reverse("control_plane:pipeline_automation_run", args=[task.pk]),
                 follow=True,
             )
@@ -2082,6 +2115,7 @@ class CdcFailureDashboardTests(TestCase):
             database_name="test",
             username="test",
         )
+        grant_test_access(self.admin, sources=[self.source])
         CdcExecutionFailure.objects.create(
             source=self.source,
             task_id="cdc-task-123",
@@ -2146,8 +2180,8 @@ class CdcFailureDashboardTests(TestCase):
         user = get_user_model().objects.create_user(username="cdc-history-viewer")
         self.client.force_login(user)
         response = self.client.get(url)
-        self.assertEqual(response.status_code, 302)
-        self.assertNotContains(response, "cdc-task-123", status_code=302)
+        self.assertEqual(response.status_code, 403)
+        self.assertNotContains(response, "cdc-task-123", status_code=403)
 
     def test_admin_navigation_includes_cdc_failures(self):
         self.admin.is_superuser = True
@@ -2185,6 +2219,7 @@ class CdcFailureDashboardTests(TestCase):
     def test_dashboard_hides_cdc_failure_details_from_non_admins(self, redis_client):
         redis_client.return_value.keys.return_value = []
         user = get_user_model().objects.create_user(username="cdc-viewer")
+        grant_test_access(user, codes=["view_dashboard"])
         self.client.force_login(user)
         response = self.client.get(reverse("control_plane:dashboard"))
         self.assertNotContains(response, "cdc-task-123")
@@ -2196,6 +2231,7 @@ class EmailAuditDashboardTests(TestCase):
         self.admin = get_user_model().objects.create_user(
             username="email-widget-admin", is_staff=True
         )
+        grant_test_access(self.admin, codes=["view_dashboard", "view_email_audit"])
         self.client.force_login(self.admin)
 
     @patch("control_plane.views.dashboard.get_redis_client")
@@ -2253,6 +2289,7 @@ class EmailAuditDashboardTests(TestCase):
                 other_admin = get_user_model().objects.create_user(
                     username="other-email-widget-admin", is_staff=True
                 )
+                grant_test_access(other_admin, codes=["view_dashboard", "view_email_audit"])
                 self.client.force_login(other_admin)
                 self.assertTrue(self.client.get(url).context["widget_prefs"].show_email_audit)
                 self.client.force_login(self.admin)
@@ -2268,6 +2305,7 @@ class EmailAuditDashboardTests(TestCase):
                     is_staff=False,
                     is_superuser=is_superuser,
                 )
+                grant_test_access(user, codes=["view_dashboard"])
                 self.client.force_login(user)
                 response = self.client.get(reverse("control_plane:dashboard"))
                 self.assertEqual(list(response.context["recent_email_audits"]), [])
@@ -2277,7 +2315,7 @@ class EmailAuditDashboardTests(TestCase):
                 self.assertNotContains(response, "toggleEmailAuditWidget(")
                 self.assertEqual(
                     self.client.get(reverse("control_plane:email_audit_logs")).status_code,
-                    302,
+                    403,
                 )
 
     @patch("control_plane.views.dashboard.get_redis_client")
@@ -2309,6 +2347,7 @@ class EmailAuditBreadcrumbTests(TestCase):
         admin = get_user_model().objects.create_user(
             username="email-audit-admin", is_staff=True
         )
+        grant_test_access(admin, codes=["view_email_audit"])
         self.client.force_login(admin)
         response = self.client.get(reverse("control_plane:email_audit_logs"))
         self.assertEqual(response.status_code, 200)
@@ -2321,6 +2360,7 @@ class EmailAuditBreadcrumbTests(TestCase):
         admin = get_user_model().objects.create_user(
             username="email-control-admin", is_staff=True
         )
+        grant_test_access(admin, codes=["view_email_audit", "delete_email_audit"])
         self.client.force_login(admin)
         log = EmailAuditLog.objects.create(
             recipients='test\'"${danger}<tag>',
@@ -2346,6 +2386,7 @@ class ActivePipelineExecutionsTests(TestCase):
         self.user = get_user_model().objects.create_user(
             username="pipeline-viewer", is_superuser=True, is_staff=True
         )
+        grant_test_access(self.user, codes=["view_dashboard", "view_all_pipeline_runs"])
         self.client.force_login(self.user)
         self.data = {
             f"task-{number:02}": {
@@ -2479,6 +2520,7 @@ class ActiveReportGenerationsTests(TestCase):
         user = get_user_model().objects.create_user(
             username="report-viewer", is_staff=True, is_superuser=True
         )
+        grant_test_access(user, codes=["view_dashboard", "view_all_reports"])
         self.client.force_login(user)
         source = SourceProfile.objects.create(
             name="Report source", db_type=DbChoice.MYSQL,
@@ -2626,6 +2668,7 @@ class UserStatusViewTests(TestCase):
         )
         self.admin_account = ControlPlaneUser.objects.create(auth_user=self.admin, username="admin")
         self.target_account = ControlPlaneUser.objects.create(auth_user=self.target, username="target")
+        grant_test_access(self.admin, codes=["view_accounts", "view_profiles", "manage_accounts"])
         self.client.force_login(self.admin)
 
     def test_toggle_deactivates_user_and_records_audit_history(self):
@@ -2661,7 +2704,7 @@ class UserStatusViewTests(TestCase):
         self.assertNotContains(response, "Assigned Sources")
         self.assertNotContains(response, "No sources assigned")
         self.assertNotContains(response, ">User</th>")
-        self.assertContains(response, reverse("control_plane:account_source_access", args=[self.target_account.pk]))
+        self.assertNotContains(response, f"/accounts/{self.target_account.pk}/sources/")
 
         response = self.client.get(reverse("control_plane:account_list"), {"q": "no-such-user"})
         self.assertContains(response, 'colspan="5"')
@@ -2700,12 +2743,9 @@ class UserStatusViewTests(TestCase):
                     reverse("control_plane:account_list"), {"q": self.target.username}
                 )
                 html = response.content.decode()
-                manage = html.index(reverse("control_plane:account_source_access", args=[self.target_account.pk]))
                 toggle = html.index(reverse("control_plane:account_toggle_active", args=[self.target_account.pk]))
                 edit = html.index(f'href="{reverse("control_plane:account_edit", args=[self.target_account.pk])}"')
-                self.assertLess(manage, toggle)
                 self.assertLess(toggle, edit)
-                self.assertIn("text-sky-400", html[manage:toggle])
                 self.assertIn(toggle_color, html[toggle:edit])
                 self.assertIn(toggle_label, html[toggle:edit])
                 self.assertIn("text-slate-200", html[edit:edit + 300])
@@ -2715,12 +2755,10 @@ class UserStatusViewTests(TestCase):
             reverse("control_plane:account_list"), {"q": self.admin.username}
         )
         html = response.content.decode()
-        manage = html.index(reverse("control_plane:account_source_access", args=[self.admin_account.pk]))
         disabled = html.index("You cannot deactivate your own account")
         edit = html.index(f'href="{reverse("control_plane:account_edit", args=[self.admin_account.pk])}"')
-        self.assertLess(manage, disabled)
         self.assertLess(disabled, edit)
-        self.assertIn('disabled', html[manage:disabled])
+        self.assertIn('disabled', html[disabled - 50:disabled])
 
     def test_admin_cannot_deactivate_their_own_account(self):
         response = self.client.post(
@@ -2764,6 +2802,7 @@ class WarehouseFieldSelectionTests(TestCase):
             database_name="test_db",
             username="test_user",
         )
+        grant_test_access(admin, sources=[self.source])
         self.table = SourceTable.objects.create(
             source=self.source,
             schema_name="public",

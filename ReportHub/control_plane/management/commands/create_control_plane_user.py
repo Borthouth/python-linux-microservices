@@ -30,11 +30,6 @@ class Command(BaseCommand):
             action="store_true",
             help="Create any missing requested profiles as empty profiles.",
         )
-        parser.add_argument(
-            "--staff",
-            action="store_true",
-            help="Grant global Control Plane administrator privileges.",
-        )
 
     def handle(self, *args, **options):
         username = options["username"].strip()
@@ -105,7 +100,7 @@ class Command(BaseCommand):
             first_name=details["first_name"],
             last_name=details["last_name"],
             is_active=True,
-            is_staff=options["staff"],
+            is_staff=False,
             is_superuser=False,
         )
         try:
@@ -138,9 +133,8 @@ class Command(BaseCommand):
                 raise CommandError(USER_DETAILS_ERROR) from error
             raise
 
-        account_type = "administrator" if options["staff"] else "user"
         self.stdout.write(
             self.style.SUCCESS(
-                f'Created Control Plane {account_type} account "{account.username}".'
+                f'Created Control Plane user account "{account.username}".'
             )
         )

@@ -1,5 +1,8 @@
 import json
+import re
+from html import unescape
 from unittest.mock import patch
+from urllib.parse import parse_qs, urlsplit
 from uuid import uuid4
 
 from django.contrib.auth import get_user_model
@@ -9,11 +12,20 @@ from django.urls import reverse
 from django.utils import timezone
 
 from control_plane.models import (
+    ControlPlaneProfile, ControlPlaneProfileMembership, ControlPlaneProfilePermission, ControlPlaneUser,
     SourceProfile, SourceTable, TransferDestination, UserWidgetPreference,
 )
 from control_plane.views.file_deliveries import file_delivery_resend_view
 from reports.delivery import DeliveryError
 from reports.models import ReportDefinition, ReportExecution, ReportFileDelivery
+
+
+def grant_permissions(user, *codes):
+    account = ControlPlaneUser.objects.create(auth_user=user, username=user.username)
+    profile = ControlPlaneProfile.objects.create(name=f"Delivery test {user.username}")
+    ControlPlaneProfileMembership.objects.create(user=account, profile=profile)
+    for code in codes:
+        ControlPlaneProfilePermission.objects.create(profile=profile, permission_id=code)
 
 
 @override_settings(CACHES={"default": {"BACKEND": "django.core.cache.backends.locmem.LocMemCache"}})
@@ -23,6 +35,7 @@ class FileDeliveryAuditTests(TestCase):
         cls.admin = get_user_model().objects.create_user(
             username="file-audit-admin", is_staff=True
         )
+        grant_permissions(cls.admin, "view_file_deliveries", "retry_file_delivery")
         source = SourceProfile.objects.create(
             name="Delivery source", host="example.test", database_name="delivery",
             username="reader",
@@ -82,8 +95,11 @@ class FileDeliveryAuditTests(TestCase):
         self.assertEqual(response.context["page_obj"].paginator.count, 22)
         self.assertEqual(len(response.context["page_obj"]), 20)
         self.assertContains(response, "page=2")
-        self.assertContains(response, "q=Archive%20match")
-        self.assertContains(response, "status=failed")
+        page_link = re.search(r'href="([^"]*page=2)"', response.content.decode())
+        self.assertIsNotNone(page_link)
+        params = parse_qs(urlsplit(unescape(page_link.group(1))).query)
+        self.assertEqual(params["q"][0].strip(), "Archive match")
+        self.assertEqual(params["status"], ["failed"])
         response = self.client.get(self.url, {"q": "Archive match", "status": "failed", "page": 2})
         self.assertEqual(len(response.context["page_obj"]), 2)
         for query in (self.report.name, self.destination.name, "monthly.csv", "Transfer refused"):
@@ -124,7 +140,7 @@ class FileDeliveryAuditTests(TestCase):
         self.assertContains(response, "No file delivery audit records found.")
 
     @patch("control_plane.views.file_deliveries.queue_delivery")
-    def test_staff_only_including_inactive_and_nonstaff_superuser(self, queue):
+    def test_permissions_required_including_inactive_and_superuser(self, queue):
         delivery = self.create_delivery()
         users = [
             None,
@@ -144,8 +160,11 @@ class FileDeliveryAuditTests(TestCase):
                 for method in ("get", "post"):
                     with self.subTest(user=user, url=url, method=method):
                         response = getattr(self.client, method)(url)
-                        self.assertEqual(response.status_code, 302)
-                        self.assertTrue(response.url.startswith(reverse("control_plane:login")))
+                        if user is None or not user.is_active:
+                            self.assertEqual(response.status_code, 302)
+                            self.assertTrue(response.url.startswith(reverse("control_plane:login")))
+                        else:
+                            self.assertEqual(response.status_code, 403)
         queue.assert_not_called()
 
     @patch("control_plane.views.file_deliveries.queue_delivery")
@@ -233,6 +252,7 @@ class FileDeliveryDashboardTests(TestCase):
         self.admin = get_user_model().objects.create_user(
             username="file-widget-admin", is_staff=True
         )
+        grant_permissions(self.admin, "view_dashboard", "view_file_deliveries")
         self.client.force_login(self.admin)
         redis_patch = patch("control_plane.views.dashboard.get_redis_client")
         self.redis = redis_patch.start().return_value
@@ -300,6 +320,7 @@ class FileDeliveryDashboardTests(TestCase):
             content_type="application/json",
         )
         other = get_user_model().objects.create_user(username="other-file-admin", is_staff=True)
+        grant_permissions(other, "view_dashboard", "view_file_deliveries")
         self.client.force_login(other)
         self.assertTrue(
             self.client.get(reverse("control_plane:dashboard")).context["widget_prefs"].show_file_deliveries
@@ -312,6 +333,7 @@ class FileDeliveryDashboardTests(TestCase):
                 user = get_user_model().objects.create_user(
                     username=f"file-widget-reader-{is_superuser}", is_superuser=is_superuser
                 )
+                grant_permissions(user, "view_dashboard")
                 self.client.force_login(user)
                 response = self.client.get(reverse("control_plane:dashboard"))
                 self.assertEqual(response.context["recent_file_deliveries"], [])

@@ -4,6 +4,7 @@ from urllib.parse import urlencode
 
 from kombu.exceptions import OperationalError
 from django.contrib import messages
+from django.core.exceptions import PermissionDenied
 from django.core.paginator import EmptyPage, Paginator
 from django.db import transaction
 from django.db.models import Count, Q
@@ -31,7 +32,7 @@ from operations_plane.models import OperationsLogAnalysis, OperationsLogSearch
 from operations_plane.saved_results import SAVED_FILTER_FIELDS, filter_saved_results, saved_result_filters
 from operations_plane.source_status import collection_status
 from operations_plane.tasks import _filters_for, _serialize_log_rows, run_log_analysis, run_log_search
-from operations_plane.views import operations_user_required
+from operations_plane.views import operations_permission_required, operations_user_required
 from otel.source_policy import SOURCE_CATEGORIES
 
 
@@ -182,7 +183,7 @@ def _analysis_context(request, search, filters=None):
     }
 
 
-@operations_user_required
+@operations_permission_required('search_logs')
 def logs_view(request):
     form = OperationsLogSearchForm(request.GET if request.GET else None)
     rows = []
@@ -273,7 +274,7 @@ def logs_view(request):
         'searched': searched,
         'search_result': search_result,
         'search': saved_search,
-        **(_analysis_context(request, saved_search, filters={}) if saved_search else {}),
+        **(_analysis_context(request, saved_search, filters={}) if saved_search and request.operations_user.has_permission('view_ai') else {}),
         'filters': filters,
         'form_values': form_values,
         'latest_ingestion': latest,
@@ -287,7 +288,7 @@ def logs_view(request):
     return render(request, 'operations_plane/logs/logs_page.html', context)
 
 
-@operations_user_required
+@operations_permission_required('live_logs')
 @require_GET
 def live_logs_view(request):
     form = OperationsLiveLogForm(request.GET or {'limit': 25})
@@ -301,7 +302,7 @@ def live_logs_view(request):
 
 
 @never_cache
-@operations_user_required
+@operations_permission_required('live_logs')
 @require_GET
 def live_logs_data(request):
     form = OperationsLiveLogForm(request.GET or {'limit': 25})
@@ -336,6 +337,8 @@ def live_logs_data(request):
 @operations_user_required
 @require_GET
 def log_event_view(request, event_id):
+    if not any(request.operations_user.has_permission(p) for p in ('live_logs', 'search_logs')):
+        raise PermissionDenied
     cursor = OperationsLogCursorForm({
         'event_id': str(event_id), 'event_time': request.GET.get('event_time', ''),
     })
@@ -354,13 +357,17 @@ def log_event_view(request, event_id):
 @operations_user_required
 @require_GET
 def log_search_detail_view(request, search_id):
+    if not any(request.operations_user.has_permission(p) for p in ('search_logs', 'saved_searches')):
+        raise PermissionDenied
     search = get_object_or_404(
         OperationsLogSearch,
         pk=search_id,
         requested_by=request.operations_user,
     )
     filters = _filters_for(search)
-    analysis_context = _analysis_context(request, search)
+    analysis_context = _analysis_context(request, search) if request.operations_user.has_permission('view_ai') else {
+        'analysis': None, 'analyses': [], 'saved_result_filters': saved_result_filters(request.GET),
+    }
     parameters = request.GET.copy()
     parameters.update(analysis_context['saved_result_filters'])
     form = OperationsSavedResultsForm(parameters, rows=search.results)
@@ -404,7 +411,7 @@ def log_search_detail_view(request, search_id):
     )
 
 
-@operations_user_required
+@operations_permission_required('saved_searches')
 @require_GET
 def log_search_history_view(request):
     form = OperationsSearchHistoryForm(request.GET)
@@ -460,7 +467,7 @@ def log_search_history_view(request):
 
 
 @require_POST
-@operations_user_required
+@operations_permission_required('saved_searches', 'delete_searches')
 def delete_log_search_view(request, search_id):
     with transaction.atomic():
         search = get_object_or_404(
@@ -482,7 +489,7 @@ def delete_log_search_view(request, search_id):
 
 @never_cache
 @require_POST
-@operations_user_required
+@operations_permission_required('view_ai', 'run_ai')
 def analyze_logs_view(request):
     wants_json = request.headers.get('Accept') == 'application/json'
     form = OperationsLogAnalysisForm(request.POST)
@@ -553,7 +560,7 @@ def _analysis_payload(request, analysis):
 
 
 @never_cache
-@operations_user_required
+@operations_permission_required('view_ai')
 @require_GET
 def log_analysis_status_view(request, analysis_id):
     analysis = get_object_or_404(
@@ -562,14 +569,14 @@ def log_analysis_status_view(request, analysis_id):
     return JsonResponse(_analysis_payload(request, analysis))
 
 
-@operations_user_required
+@operations_permission_required('view_ai')
 def log_analysis_detail_view(request, analysis_id):
     analysis = get_object_or_404(
         OperationsLogAnalysis,
         pk=analysis_id,
         requested_by=request.operations_user,
     )
-    if analysis.search_id:
+    if analysis.search_id and any(request.operations_user.has_permission(p) for p in ('search_logs', 'saved_searches')):
         return redirect(
             reverse('operations_plane:log_search_detail', args=[analysis.search_id])
             + f'?analysis={analysis.pk}#ai-analysis',

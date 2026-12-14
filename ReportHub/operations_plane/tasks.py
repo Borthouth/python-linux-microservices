@@ -5,6 +5,8 @@ from urllib.parse import urlparse
 
 from celery import shared_task
 from django.conf import settings
+from django.contrib.auth import get_user_model
+from django.db import transaction
 from django.utils import timezone
 
 from operations_plane.log_store import (
@@ -14,7 +16,9 @@ from operations_plane.log_store import (
     analysis_log_data,
     search_logs,
 )
-from operations_plane.models import OperationsLogAnalysis, OperationsLogSearch
+from operations_plane.models import (
+    OperationsLogAnalysis, OperationsLogSearch, OperationsProfile, OperationsUser,
+)
 from operations_plane.saved_results import filter_saved_results
 from reports.ollama import OllamaUnavailable, generate_text
 
@@ -105,15 +109,79 @@ def _serialize_log_rows(rows):
     return serialized
 
 
+def _authorized_job(record, *permissions):
+    account = (
+        OperationsUser.objects.filter(
+            pk=record.requested_by_id,
+            is_active=True,
+            auth_user__is_active=True,
+            auth_user__control_plane_account__isnull=True,
+        )
+        .select_related('auth_user', 'profile')
+        .prefetch_related('profile__permissions')
+        .first()
+    )
+    authorized = (
+        account is not None
+        and all(account.has_permission(permission) for permission in permissions)
+    )
+    if not authorized:
+        with transaction.atomic():
+            current = type(record).objects.select_for_update().filter(
+                pk=record.pk, status__in=[record.Status.QUEUED, record.Status.RUNNING],
+            ).first()
+            if current:
+                current.status = record.Status.FAILED
+                current.error_message = 'The requesting account no longer has permission to run this job.'
+                current.finished_at = timezone.now()
+                current.save(update_fields=['status', 'error_message', 'finished_at', 'updated_at'])
+    return authorized
+
+
+class JobAuthorizationRevoked(Exception):
+    pass
+
+
+def _check_job_authorized(record, *permissions):
+    if not _authorized_job(record, *permissions):
+        raise JobAuthorizationRevoked
+
+
+def _commit_job(record, expected_status, permissions, **updates):
+    # Match the profile-first lock order used by Operations administration.
+    with transaction.atomic():
+        list(OperationsProfile.objects.select_for_update().order_by('pk').values_list('pk', flat=True))
+        account = OperationsUser.objects.filter(pk=record.requested_by_id).values('auth_user_id').first()
+        if account:
+            list(get_user_model().objects.select_for_update().filter(pk=account['auth_user_id']))
+            list(OperationsUser.objects.select_for_update().filter(pk=record.requested_by_id))
+        if not _authorized_job(record, *permissions):
+            return False
+        current = type(record).objects.select_for_update().filter(
+            pk=record.pk, status=expected_status,
+        ).first()
+        if current is None:
+            return False
+        for field, value in updates.items():
+            setattr(current, field, value)
+        current.save(update_fields=[*updates, 'updated_at'])
+        for field in updates:
+            setattr(record, field, getattr(current, field))
+        record.updated_at = current.updated_at
+        return True
+
+
 @shared_task(name='operations_plane.run_log_search')
 def run_log_search(search_id):
     search = OperationsLogSearch.objects.get(pk=search_id)
     if search.status != OperationsLogSearch.Status.QUEUED:
         return
-
-    search.status = OperationsLogSearch.Status.RUNNING
-    search.started_at = timezone.now()
-    search.save(update_fields=['status', 'started_at', 'updated_at'])
+    permissions = ('search_logs',)
+    if not _commit_job(
+        search, search.Status.QUEUED, permissions,
+        status=search.Status.RUNNING, started_at=timezone.now(),
+    ):
+        return
 
     before = None
     after = None
@@ -122,13 +190,20 @@ def run_log_search(search_id):
     if search.after_event_time and search.after_event_id:
         after = (search.after_event_time, str(search.after_event_id))
     try:
+        _check_job_authorized(search, *permissions)
         result = search_logs(
             _filters_for(search),
             before=before,
             after=after,
             query_settings=HISTORICAL_SEARCH_SETTINGS,
+            check_authorized=lambda: _check_job_authorized(search, *permissions),
         )
+        _check_job_authorized(search, *permissions)
+    except JobAuthorizationRevoked:
+        return
     except LogStoreUnavailable as exc:
+        if not _authorized_job(search, *permissions):
+            return
         logger.warning('Historical Operations log search failed: %s', type(exc).__name__)
         search.status = OperationsLogSearch.Status.FAILED
         search.error_message = (
@@ -138,19 +213,12 @@ def run_log_search(search_id):
         search.save(update_fields=['status', 'error_message', 'finished_at', 'updated_at'])
         raise
 
-    search.results = _serialize_log_rows(result['rows'])
-    search.total_events = len(result['rows'])
-    search.has_more = result['has_more']
-    search.status = OperationsLogSearch.Status.COMPLETED
-    search.finished_at = timezone.now()
-    search.save(update_fields=[
-        'results',
-        'total_events',
-        'has_more',
-        'status',
-        'finished_at',
-        'updated_at',
-    ])
+    _commit_job(
+        search, search.Status.RUNNING, permissions,
+        results=_serialize_log_rows(result['rows']),
+        total_events=len(result['rows']), has_more=result['has_more'],
+        status=search.Status.COMPLETED, finished_at=timezone.now(),
+    )
 
 
 def _ensure_local_ollama():
@@ -167,7 +235,7 @@ def _ensure_local_ollama():
         )
 
 
-def _summarize_log_data(data):
+def _summarize_log_data(data, check_authorized=None):
     samples = data['samples']
     if not samples:
         return 'No matching log events were found for this selection.'
@@ -186,13 +254,18 @@ def _summarize_log_data(data):
         f"Sample coverage: {coverage}\n"
         'Data:\n'
     )
-    summaries = [
-        _generate_summary(prompt)
-        for prompt in _prompt_batches(prefix, _sample_groups(samples))
-    ]
+    def generate(prompt):
+        if check_authorized:
+            check_authorized()
+        summary = _generate_summary(prompt)
+        if check_authorized:
+            check_authorized()
+        return summary
+
+    summaries = [generate(prompt) for prompt in _prompt_batches(prefix, _sample_groups(samples))]
     while len(summaries) > 1:
         summaries = [
-            _generate_summary(prompt)
+            generate(prompt)
             for prompt in _prompt_batches(prefix, summaries)
         ]
     return f'{summaries[0]}\n\n{coverage}'
@@ -222,20 +295,33 @@ def run_log_analysis(analysis_id):
     analysis = OperationsLogAnalysis.objects.get(pk=analysis_id)
     if analysis.status != OperationsLogAnalysis.Status.QUEUED:
         return
-
-    analysis.status = OperationsLogAnalysis.Status.RUNNING
-    analysis.started_at = timezone.now()
-    analysis.save(update_fields=['status', 'started_at', 'updated_at'])
+    permissions = ('view_ai', 'run_ai')
+    if not _commit_job(
+        analysis, analysis.Status.QUEUED, permissions,
+        status=analysis.Status.RUNNING, started_at=timezone.now(),
+    ):
+        return
 
     try:
+        _check_job_authorized(analysis, *permissions)
         _ensure_local_ollama()
         if analysis.saved_result_filters is None:
-            data = analysis_log_data(_filters_for(analysis))
+            data = analysis_log_data(
+                _filters_for(analysis),
+                check_authorized=lambda: _check_job_authorized(analysis, *permissions),
+            )
         else:
             data = _saved_analysis_data(analysis)
+        _check_job_authorized(analysis, *permissions)
         data['sampled_events'] = len(data['samples'])
-        summary = _summarize_log_data(data)
+        summary = _summarize_log_data(
+            data, check_authorized=lambda: _check_job_authorized(analysis, *permissions),
+        )
+    except JobAuthorizationRevoked:
+        return
     except LogStoreUnavailable as exc:
+        if not _authorized_job(analysis, *permissions):
+            return
         logger.warning('Operations log analysis data query failed: %s', type(exc).__name__)
         analysis.error_message = 'ClickHouse could not provide the requested log data.'
         analysis.status = OperationsLogAnalysis.Status.FAILED
@@ -248,6 +334,8 @@ def run_log_analysis(analysis_id):
         ])
         raise
     except (OllamaUnavailable, ValueError) as exc:
+        if not _authorized_job(analysis, *permissions):
+            return
         logger.warning('Operations log AI analysis failed: %s', type(exc).__name__)
         analysis.error_message = (
             'Local AI analysis failed. Check Ollama availability and try again.'
@@ -262,18 +350,9 @@ def run_log_analysis(analysis_id):
         ])
         raise
 
-    analysis.total_events = data['total_events']
-    analysis.sampled_events = data['sampled_events']
-    analysis.breakdown = data['breakdown']
-    analysis.summary = summary
-    analysis.status = OperationsLogAnalysis.Status.COMPLETED
-    analysis.finished_at = timezone.now()
-    analysis.save(update_fields=[
-        'total_events',
-        'sampled_events',
-        'breakdown',
-        'summary',
-        'status',
-        'finished_at',
-        'updated_at',
-    ])
+    _commit_job(
+        analysis, analysis.Status.RUNNING, permissions,
+        total_events=data['total_events'], sampled_events=data['sampled_events'],
+        breakdown=data['breakdown'], summary=summary, status=analysis.Status.COMPLETED,
+        finished_at=timezone.now(),
+    )

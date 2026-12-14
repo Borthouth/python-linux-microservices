@@ -18,8 +18,8 @@ from bson import Decimal128, ObjectId, json_util
 from django.core.management import call_command
 from django.conf import settings
 from django.core.cache import cache
-from kafka import KafkaConsumer, KafkaProducer, TopicPartition
-from kafka.admin import KafkaAdminClient, NewTopic
+from kafka import KafkaConsumer, KafkaProducer, OffsetAndMetadata, TopicPartition
+from kafka.admin import KafkaAdminClient, NewPartitions, NewTopic
 from pymongo import MongoClient
 from pymongo.errors import ConnectionFailure
 
@@ -883,6 +883,117 @@ def main():
                     raise AssertionError("An active consumer accepted a Kafka retention gap")
 
                 wait_for("active consumer retention rejection", reject_ingestion_retention_gap)
+
+            relational_group = f"{connector_name}-relational-retention-test"
+            offset_writer = KafkaConsumer(
+                bootstrap_servers=["kafka:9092"], group_id=relational_group,
+                enable_auto_commit=False,
+            )
+            try:
+                partition = TopicPartition(snapshot_topic, 0)
+                offset_writer.assign([partition])
+                offset_writer.commit({partition: OffsetAndMetadata(0, "")})
+            finally:
+                offset_writer.close()
+
+            with patch.object(profile, "db_type", DbChoice.POSTGRESQL), \
+                    patch("etl.cdc._create_cdc_table") as create_table:
+                for group, checkpoint in (
+                    (f"{relational_group}-missing", None),
+                    (relational_group, None),
+                    (f"{relational_group}-checkpoint", {"0": 0}),
+                ):
+                    def reject_relational_retention_gap():
+                        try:
+                            _consume_source_cdc_group(
+                                profile, warehouse, [snapshot_table], 10, group,
+                                initial_offsets=checkpoint,
+                            )
+                        except RuntimeError as error:
+                            if "did not receive a partition assignment" in str(error):
+                                return False
+                            if "outside Kafka retention" not in str(error):
+                                raise
+                            return True
+                        raise AssertionError("A relational consumer accepted a Kafka retention gap")
+
+                    wait_for("relational consumer retention rejection", reject_relational_retention_gap)
+
+                relational_rebuild = SimpleNamespace(
+                    pk=snapshot_rebuild.pk, topic_prefix=connector_name,
+                    connector_name=connector_name, notification_topic=notification_topic,
+                    consumer_group=f"{relational_group}-rebuild",
+                    staging_table=snapshot_rebuild.staging_table,
+                    snapshot_end_offsets={}, status="SNAPSHOTTING",
+                    Status=SimpleNamespace(
+                        SNAPSHOTTING="SNAPSHOTTING", CUTOVER_PENDING="CUTOVER_PENDING",
+                    ),
+                )
+
+                def reject_relational_rebuild_gap():
+                    try:
+                        consume_cdc_table_rebuild_batch(
+                            relational_rebuild, profile, snapshot_table, warehouse, 10,
+                        )
+                    except RuntimeError as error:
+                        if "did not receive a partition assignment" in str(error):
+                            return False
+                        if "outside Kafka retention" not in str(error):
+                            raise
+                        return True
+                    raise AssertionError("A relational rebuild accepted a Kafka retention gap")
+
+                wait_for("relational rebuild retention rejection", reject_relational_rebuild_gap)
+                create_table.assert_not_called()
+
+            partition_prefix = f"{connector_name}-partition-change"
+            partition_group = f"{partition_prefix}-group"
+            with patch.object(profile, "db_type", DbChoice.POSTGRESQL), \
+                    patch.object(snapshot_table, "cdc_topic_prefix", partition_prefix):
+                partition_topic = _topic_name(profile, snapshot_table)
+                admin = KafkaAdminClient(bootstrap_servers=["kafka:9092"])
+                try:
+                    admin.create_topics([
+                        NewTopic(partition_topic, num_partitions=1, replication_factor=1),
+                    ])
+                    offset_writer = KafkaConsumer(
+                        bootstrap_servers=["kafka:9092"], group_id=partition_group,
+                        enable_auto_commit=False,
+                    )
+                    try:
+                        partition = TopicPartition(partition_topic, 0)
+                        offset_writer.assign([partition])
+                        offset_writer.commit({partition: OffsetAndMetadata(0, "")})
+                    finally:
+                        offset_writer.close()
+                    admin.create_partitions({partition_topic: NewPartitions(2)})
+                finally:
+                    admin.close()
+
+                with patch("etl.cdc._create_cdc_table") as create_table:
+                    def reject_partition_change():
+                        try:
+                            _consume_source_cdc_group(
+                                profile, warehouse, [snapshot_table], 10, partition_group,
+                            )
+                        except RuntimeError as error:
+                            if "partition assignment" in str(error):
+                                return False
+                            if "incomplete committed partition offsets" not in str(error):
+                                raise
+                            return True
+                        raise AssertionError("A relational consumer accepted a new partition")
+
+                    wait_for("relational partition change rejection", reject_partition_change)
+                    create_table.assert_not_called()
+                verifier = KafkaConsumer(
+                    bootstrap_servers=["kafka:9092"], group_id=partition_group,
+                    enable_auto_commit=False,
+                )
+                try:
+                    assert verifier.committed(TopicPartition(partition_topic, 1)) is None
+                finally:
+                    verifier.close()
 
             empty_collection = client["app_analytics"]["empty_snapshot_probe"]
             empty_collection.database.create_collection(empty_collection.name)

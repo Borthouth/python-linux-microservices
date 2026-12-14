@@ -1,0 +1,25 @@
+{% extends "operations_plane/base.html" %}
+{% block title %}{{ title }} | Operations{% endblock %}
+{% block content %}
+<h1 class="mb-6 text-3xl font-bold">{{ title }}</h1>
+<form method="post" class="max-w-2xl space-y-4 rounded-xl border border-slate-700 bg-slate-900 p-6">
+    {% csrf_token %}
+    {{ form.non_field_errors }}
+    {% if is_self_profile %}
+    <div class="space-y-1">
+        <p class="font-semibold">Username</p>
+        <p class="rounded border border-slate-700 bg-slate-950 px-3 py-2 text-slate-200">{{ form.instance.username }}</p>
+        <p class="text-sm text-slate-400">Your sign-in username. Contact an administrator to change it.</p>
+    </div>
+    {% endif %}
+    {% for field in form %}
+    <div class="space-y-1">
+        <div class="font-semibold">{{ field.label_tag }}</div>
+        <div class="text-slate-900">{{ field }}</div>
+        {% if field.help_text %}<p class="text-sm text-slate-400">{{ field.help_text }}</p>{% endif %}
+        <div class="text-rose-300">{{ field.errors }}</div>
+    </div>
+    {% endfor %}
+    <button class="rounded bg-indigo-600 px-4 py-2 font-semibold" type="submit">Save</button>
+</form>
+{% endblock %}

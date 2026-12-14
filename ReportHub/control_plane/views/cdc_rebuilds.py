@@ -10,7 +10,7 @@ from django.urls import reverse
 from django.views.decorators.http import require_http_methods, require_POST
 
 from control_plane.breadcrumbs import get_breadcrumbs_for_request
-from control_plane.access import authorized_source_ids
+from control_plane.access import authorized_source_ids, has_profile_permission, profile_permission_required
 from control_plane.models import (
     CdcTableRebuild,
     CdcToBatchTransition,
@@ -37,16 +37,10 @@ ACTIVE_TRANSITION_STATUSES = (
 )
 
 
-def _is_global_admin(user):
-    return user.is_staff or user.is_superuser
-
-
 def _visible_rebuilds(user):
     rebuilds = CdcTableRebuild.objects.select_related(
         "source_table__source"
     ).order_by("-updated_at", "-pk")
-    if _is_global_admin(user):
-        return rebuilds
     return rebuilds.filter(
         source_table__source_id__in=authorized_source_ids(user),
     )
@@ -54,8 +48,6 @@ def _visible_rebuilds(user):
 
 def _visible_sources(user):
     sources = SourceProfile.objects.all()
-    if _is_global_admin(user):
-        return sources
     return sources.filter(pk__in=authorized_source_ids(user))
 
 
@@ -77,16 +69,15 @@ def _return_url(request, table):
 
 
 def _can_resume_rebuild(user, source_id):
-    return _is_global_admin(user) or source_id in authorized_source_ids(
-        user,
-        role=Role.ADMIN,
+    return has_profile_permission(user, "run_cdc_rebuild") and source_id in authorized_source_ids(
+        user, role=Role.ADMIN,
     )
 
 
 def _manageable_source_tables(user):
     tables = SourceTable.objects.select_related("source")
-    if _is_global_admin(user):
-        return tables
+    if not has_profile_permission(user, "run_cdc_rebuild"):
+        return tables.none()
     return tables.filter(
         source_id__in=authorized_source_ids(user, role=Role.ADMIN),
     )
@@ -143,6 +134,7 @@ def _rebuild_start_block_reason(table):
 
 
 @login_required
+@profile_permission_required("view_cdc")
 def cdc_rebuild_list_view(request):
     query = request.GET.get("q", "").strip()
     status_filter = request.GET.get("status", "")
@@ -176,6 +168,7 @@ def cdc_rebuild_list_view(request):
 
 
 @login_required
+@profile_permission_required("view_cdc")
 def cdc_rebuild_source_tables_view(request, source_pk):
     source = get_object_or_404(_visible_sources(request.user), pk=source_pk)
     query = request.GET.get("q", "").strip()
@@ -210,6 +203,7 @@ def cdc_rebuild_source_tables_view(request, source_pk):
 
 
 @login_required
+@profile_permission_required("view_cdc")
 def cdc_rebuild_table_history_view(request, source_table_pk):
     table = get_object_or_404(_visible_rebuild_tables(request.user), pk=source_table_pk)
     breadcrumbs = get_breadcrumbs_for_request(request)
@@ -249,6 +243,7 @@ def cdc_rebuild_table_history_view(request, source_table_pk):
 
 
 @login_required
+@profile_permission_required("run_cdc_rebuild")
 @require_http_methods(["GET", "POST"])
 def cdc_rebuild_start_view(request, source_table_pk):
     tables = _manageable_source_tables(request.user)
@@ -324,6 +319,7 @@ def cdc_rebuild_start_view(request, source_table_pk):
 
 
 @login_required
+@profile_permission_required("run_cdc_rebuild")
 @require_POST
 def cdc_rebuild_resume_view(request, rebuild_pk):
     rebuild = get_object_or_404(_visible_rebuilds(request.user), pk=rebuild_pk)

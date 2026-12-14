@@ -19,8 +19,12 @@ from control_plane.models import (
     CdcToBatchTransition,
     ControlPlaneProfile,
     ControlPlaneProfileMembership,
+    ControlPlanePermission,
+    ControlPlaneProfilePermission,
+    ControlPlaneProfileSourceAccess,
     ControlPlaneUser,
     IngestionMode,
+    Role,
     SourceField,
     SourceProfile,
     SourceRelationship,
@@ -61,6 +65,11 @@ class ReportRecipientAccessTests(TestCase):
             auth_user=self.auth, username="recipient", email="recipient@example.test",
         )
         self.profile = ControlPlaneProfile.objects.create(name="Recipient team")
+        self.source_profile = ControlPlaneProfile.objects.create(name="Source viewers")
+        ControlPlaneProfileMembership.objects.create(user=self.account, profile=self.source_profile)
+        self.source_grant = ControlPlaneProfileSourceAccess.objects.create(
+            profile=self.source_profile, source=source, role=Role.VIEWER,
+        )
 
     def test_selected_user_access_only_future_runs_and_revocation(self):
         old = ReportExecution.objects.create(report=self.report, status="completed", file_path="old.csv")
@@ -123,6 +132,120 @@ class ReportRecipientAccessTests(TestCase):
         send_report_email_task.apply(args=[self.report.pk, execution.pk], throw=True).get()
         self.assertEqual(len(getattr(mail, "outbox", [])), 0)
         self.assertTrue(EmailAuditLog.objects.filter(report=self.report, status="skipped").exists())
+
+    def test_source_access_required_for_report_history_download_and_email(self):
+        ReportUserRecipient.objects.create(report=self.report, user=self.account)
+        old = ReportExecution.objects.create(report=self.report, status="completed", file_path="old.csv")
+        self.source_grant.delete()
+        self.client.force_login(self.auth)
+        self.assertNotContains(self.client.get(reverse("reports:report_list")), self.report.name)
+        self.assertEqual(self.client.get(reverse("reports:report_history", args=[self.report.pk])).status_code, 404)
+        self.assertEqual(self.client.get(reverse("reports:report_download", args=[old.pk])).status_code, 404)
+        send_report_email_task.apply(args=[self.report.pk, old.pk], throw=True).get()
+        self.assertEqual(len(mail.outbox), 0)
+
+        ControlPlaneProfileSourceAccess.objects.create(
+            profile=self.source_profile, source=self.report.source, role=Role.VIEWER,
+        )
+        current = ReportExecution.objects.create(report=self.report, status="completed")
+        self.assertContains(self.client.get(reverse("reports:report_list")), self.report.name)
+        history = self.client.get(reverse("reports:report_history", args=[self.report.pk]))
+        self.assertContains(history, str(current.pk))
+        self.assertNotContains(history, str(old.pk))
+        self.assertEqual(self.client.get(reverse("reports:report_download", args=[old.pk])).status_code, 404)
+        send_report_email_task.apply(args=[self.report.pk, current.pk], throw=True).get()
+        self.assertEqual(len(mail.outbox), 1)
+
+    def test_report_builder_field_metadata_requires_authorization(self):
+        url = reverse("reports:ajax_load_table_fields")
+        self.assertEqual(self.client.get(url).status_code, 302)
+        self.client.force_login(self.auth)
+        self.assertEqual(self.client.get(url).status_code, 403)
+
+    @patch("reports.views.execute_report_task.delay")
+    def test_non_admin_can_run_only_assigned_reports_with_source_and_permission(self, dispatch):
+        ReportUserRecipient.objects.create(report=self.report, user=self.account)
+        url = reverse("reports:report_run", args=[self.report.pk])
+        self.client.force_login(self.auth)
+
+        self.assertNotContains(self.client.get(reverse("reports:report_list")), url)
+        self.assertEqual(self.client.post(url).status_code, 403)
+        ControlPlaneProfilePermission.objects.create(
+            profile=self.source_profile,
+            permission=ControlPlanePermission.objects.get(pk="run_reports"),
+        )
+        self.assertContains(self.client.get(reverse("reports:report_list")), url)
+        self.assertEqual(self.client.get(url).status_code, 405)
+
+        response = self.client.post(url)
+        self.assertRedirects(response, reverse("reports:report_list"))
+        execution = self.report.executions.get()
+        dispatch.assert_called_once_with(str(self.report.pk), str(execution.pk))
+        self.assertEqual(self.client.get(reverse("reports:report_edit", args=[self.report.pk])).status_code, 403)
+
+        dispatch.reset_mock()
+        self.source_grant.delete()
+        self.assertEqual(self.client.post(url).status_code, 404)
+        dispatch.assert_not_called()
+
+    @patch("reports.views.execute_report_task.delay")
+    def test_staff_and_global_report_visibility_do_not_grant_running(self, dispatch):
+        self.auth.is_staff = True
+        self.auth.is_superuser = True
+        self.auth.save(update_fields=["is_staff", "is_superuser"])
+        self.client.force_login(self.auth)
+        url = reverse("reports:report_run", args=[self.report.pk])
+        self.assertNotContains(self.client.get(reverse("reports:report_list")), self.report.name)
+        self.assertEqual(self.client.post(url).status_code, 403)
+        self.assertEqual(self.client.get(reverse("reports:report_edit", args=[self.report.pk])).status_code, 403)
+
+        ControlPlaneProfilePermission.objects.create(
+            profile=self.source_profile,
+            permission=ControlPlanePermission.objects.get(pk="view_all_reports"),
+        )
+        self.assertContains(self.client.get(reverse("reports:report_list")), self.report.name)
+        self.assertEqual(self.client.post(url).status_code, 403)
+        ControlPlaneProfilePermission.objects.create(
+            profile=self.source_profile,
+            permission=ControlPlanePermission.objects.get(pk="run_reports"),
+        )
+        self.assertNotContains(self.client.get(reverse("reports:report_list")), url)
+        self.assertEqual(self.client.post(url).status_code, 404)
+        dispatch.assert_not_called()
+
+    @patch("reports.views.execute_report_task.delay")
+    def test_run_all_requires_source_but_does_not_create_email_recipient(self, dispatch):
+        for code in ("view_all_reports", "run_all_reports"):
+            ControlPlaneProfilePermission.objects.create(
+                profile=self.source_profile,
+                permission=ControlPlanePermission.objects.get(pk=code),
+            )
+        self.client.force_login(self.auth)
+        url = reverse("reports:report_run", args=[self.report.pk])
+        self.assertContains(self.client.get(reverse("reports:report_list")), url)
+        self.assertRedirects(self.client.post(url), reverse("reports:report_list"))
+        dispatch.assert_called_once()
+        self.assertFalse(self.report.user_recipients.exists())
+        self.assertFalse(self.report.profile_recipients.exists())
+        self.source_grant.delete()
+        self.assertNotContains(self.client.get(reverse("reports:report_list")), url)
+        self.assertEqual(self.client.post(url).status_code, 404)
+
+    @patch("reports.views.execute_report_task.delay")
+    def test_inactive_report_cannot_be_run_by_assigned_user(self, dispatch):
+        ReportUserRecipient.objects.create(report=self.report, user=self.account)
+        ControlPlaneProfilePermission.objects.create(
+            profile=self.source_profile,
+            permission=ControlPlanePermission.objects.get(pk="run_reports"),
+        )
+        self.report.is_active = False
+        self.report.save(update_fields=["is_active"])
+        self.client.force_login(self.auth)
+
+        response = self.client.post(reverse("reports:report_run", args=[self.report.pk]))
+        self.assertRedirects(response, reverse("reports:report_list"))
+        self.assertFalse(self.report.executions.exists())
+        dispatch.assert_not_called()
 
 
 class ReportCutoverGuardTests(TransactionTestCase):
@@ -472,6 +595,13 @@ class ReportManagementDownloadTests(TestCase):
             password="test-password",
             is_staff=True,
         )
+        account = ControlPlaneUser.objects.create(auth_user=admin, username="report-admin")
+        profile = ControlPlaneProfile.objects.create(name="Report management")
+        ControlPlaneProfileMembership.objects.create(user=account, profile=profile)
+        for code in ("manage_reports", "view_all_reports", "run_reports"):
+            ControlPlaneProfilePermission.objects.create(
+                profile=profile, permission=ControlPlanePermission.objects.get(pk=code),
+            )
         self.client.force_login(admin)
         source = SourceProfile.objects.create(
             name="Download test source",
@@ -490,6 +620,8 @@ class ReportManagementDownloadTests(TestCase):
             source=source,
             base_table=table,
         )
+        ControlPlaneProfileSourceAccess.objects.create(profile=profile, source=source, role=Role.VIEWER)
+        ReportUserRecipient.objects.create(report=self.report, user=account)
 
     def test_pending_cutover_blocks_report_metadata_writes(self):
         CdcToBatchTransition.objects.create(

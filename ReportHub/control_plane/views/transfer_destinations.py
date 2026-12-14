@@ -1,5 +1,6 @@
 from django.contrib import messages
-from django.contrib.auth.decorators import login_required, user_passes_test
+from django.contrib.auth.decorators import login_required
+from control_plane.access import profile_permission_required
 from django.core.paginator import Paginator
 from django.db import transaction
 from django.db.models import Q
@@ -14,12 +15,8 @@ from control_plane.tasks import expire_destination_test, queue_destination_test
 from reports.sftp import DeliveryError
 
 
-def is_admin(user):
-    return user.is_staff or user.is_superuser
-
-
 @login_required
-@user_passes_test(is_admin)
+@profile_permission_required("view_integrations")
 @require_http_methods(["GET"])
 def transfer_destination_list_view(request):
     destinations = TransferDestination.objects.defer(
@@ -45,7 +42,7 @@ def transfer_destination_list_view(request):
 
 
 @login_required
-@user_passes_test(is_admin)
+@profile_permission_required("manage_integrations")
 @require_http_methods(["POST"])
 def transfer_destination_toggle_view(request, pk):
     with transaction.atomic():
@@ -63,7 +60,7 @@ def transfer_destination_toggle_view(request, pk):
 
 
 @login_required
-@user_passes_test(is_admin)
+@profile_permission_required("manage_integrations")
 @require_http_methods(["POST"])
 def transfer_destination_test_view(request, pk):
     try:
@@ -78,7 +75,7 @@ def transfer_destination_test_view(request, pk):
 
 
 @login_required
-@user_passes_test(is_admin)
+@profile_permission_required("view_integrations")
 @never_cache
 @require_http_methods(["GET"])
 def transfer_destination_test_status_view(request, pk):
@@ -90,7 +87,7 @@ def transfer_destination_test_status_view(request, pk):
 
 
 @login_required
-@user_passes_test(is_admin)
+@profile_permission_required("manage_integrations")
 @sensitive_post_parameters("password", "private_key", "private_key_passphrase")
 @never_cache
 @require_http_methods(["GET", "POST"])
@@ -137,7 +134,7 @@ def transfer_destination_edit_view(request, pk=None):
 
 
 @login_required
-@user_passes_test(is_admin)
+@profile_permission_required("manage_integrations")
 @require_http_methods(["GET", "POST"])
 def transfer_destination_delete_view(request, pk):
     destination = get_object_or_404(TransferDestination, pk=pk)

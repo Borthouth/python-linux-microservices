@@ -27,21 +27,21 @@ for the current worktree.
 - **Asynchronous Reporting:** Celery report tasks query ClickHouse and currently assemble export data in memory. Chunked/streaming report exports remain planned. Other background work uses dedicated Celery queues.
 - **Django Control Plane & Standardized Shell Layout:** Centralized `base.html`, role-based access configuration, self-service profile management, source database profiles, scheduled ETL task management, and user widget preferences. Collaborative workspaces and report sharing links are not currently implemented.
 - **Audit History:** Selected control-plane models use historical records, pipeline automation changes have a dedicated audit log, and `/control-plane/audit/` displays available configuration history only after Search is selected. Enter a search or action filter, or submit both empty to view all entries. Separate email-delivery and failed-task (DLQ) audit/management pages are also available; a consolidated multi-domain audit suite is not implemented.
-- **Dead Letter Queue (DLQ) & Background Task Governance:** The searchable, paginated `/control-plane/dlq/` page tracks supported failures and retry attempts for report generation and data-source sync, connection tests, and schema introspection. Retries run the task again and report runs may resend emails or deliver files. Older Redis entries (`dlq:task:*`) remain visible but cannot be requeued because they lack replay details; report failures without a recorded execution also cannot be requeued. Delivery and CDC retries are not supported here. Statuses reflect the last observed state: a publishing, queued or running task can remain there if a process stops, and an uncertain publication requires investigation to avoid duplicate work. There is currently no in-app resolution for these stuck or uncertain states.
+- **Dead Letter Queue (DLQ) & Background Task Governance:** The searchable, paginated `/control-plane/dlq/` page tracks supported database-backed failures and retry attempts for report generation and data-source sync, connection tests, and schema introspection. Retries run the task again and report runs may resend emails or deliver files. Report failures without a recorded execution cannot be requeued. Delivery and CDC retries are not supported here. Statuses reflect the last observed state: a publishing, queued or running task can remain there if a process stops, and an uncertain publication requires investigation to avoid duplicate work. There is currently no in-app resolution for these stuck or uncertain states.
 - **Active pipeline telemetry:** The dashboard refreshes the five most recent tasks last reported as running every three seconds. The full searchable, paginated list is under **Operations > Active Pipeline Executions**, with a fixed current-step filter; table and collection names can be found using search. Redis progress records are not a live worker census: interrupted or completed batch tasks may remain marked running until their records expire.
 - **Active report generations:** The dashboard refreshes the five newest report executions recorded as running every three seconds. The full list is searchable by report name, filterable by current step, and paginated under **Operations > Active Report Generations**. Steps reflect last-saved progress; an unrecognized progress value is shown as Unknown. A recorded running status does not guarantee that its worker is still running.
 - **Asynchronous Email Delivery & Status Auditing:** Celery-driven background email dispatches backed by Django's email backend and a local development test email server. Includes an **Email Delivery Audit & Governance Module** tracking delivery lifecycles (`sent`, `delivered`, `failed`, `bounced`), retry counts, error tracebacks, and inspection modals. Its legacy re-queue action changes audit status but does not resend the email.
-  Staff users can view the five latest audit records on the dashboard and toggle the widget under **Customize Widgets**; the widget links to the full audit page.
+  Users with email-audit permission can view the five latest audit records on the dashboard and toggle the widget under **Customize Widgets**; the widget links to the full audit page.
 - **Asynchronous UI Status & Toast Notification Architecture:** Database connection testing uses HTMX polling (`every 2s` while running), backed by CSP-compliant event-driven (`htmx:afterSwap`) floating toast notifications and robust fallback UI states ("Ready", "Running...", "Failed"). Polling stops when the test succeeds or fails.
 - **Dynamic Warehouse Provisioning:** Rather than hardcoding models, ReportHub inspects source databases (`information_schema` / catalog views), allows selective field mapping via an interactive master-detail UI, and provisions analytical tables with source namespacing and logical foreign-key metadata.
 - **Multi-Source Ingestion:** ClickHouse table names include the source ID for source identification. Reports can join directly related tables within one source; cross-source linking and reporting are planned, not implemented.
 - **Security & Access Configuration:**
-  1. *Source Access Assignments:* Legacy `UserSourceAccess` grants remain per-user; new Control Plane accounts can receive source-scoped roles through shared profiles. Current CDC source visibility and rebuild authorization honor both kinds of grants.
-  2. *Role-Based Access Control (RBAC):* Viewer, Analyst/Builder, and System Admin roles apply to source grants; Django staff/superuser flags retain global administrator access.
+  1. *Source Access Assignments:* Source-scoped roles are granted through shared profiles.
+  2. *Role-Based Access Control (RBAC):* Viewer, Analyst/Builder, and System Admin roles apply to profile source grants. Django staff/superuser flags are not runtime application permission overrides.
   3. *Tenant Row-Level Security:* Company-scoped `company_id` query injection is not currently implemented.
   4. *Security Hardening:* Includes `django-csp`, HttpOnly session/CSRF cookies, and configured Django security headers. Compose publishes database, Redis, ClickHouse, and MinIO-console ports to the host; restrict them with firewall/network settings for deployments.
 - **Operational Audit Views:** Available views include configuration history, DLQ task management, email and SFTP delivery audit, and pipeline/report execution histories. Consolidated ETL metrics and login-security audit views remain future work.
-- **Report Executions & Artifact Downloads:** Track report execution status and history (`ReportExecution`), store completed exports in MinIO, and provide authenticated downloads to administrators. The report list polls while an execution is queued or running and stops when it finishes. Each upload attempt uses a unique object path and records expected size and SHA-256 before upload; completion verifies the stored size and checksum metadata. Staff can reconcile the current uncertain attempt from **All Report Runs**. Missing or mismatched objects are retained for review and never automatically deleted. Reconciliation finalizes artifact state only; it does not replay email or file-delivery fan-out.
+- **Report Executions & Artifact Downloads:** Track report execution status and history (`ReportExecution`), store completed exports in MinIO, and provide authorized downloads. The report list polls while an execution is queued or running and stops when it finishes. Each upload attempt uses a unique object path and records expected size and SHA-256 before upload; completion verifies the stored size and checksum metadata. Users with artifact-reconciliation permission can reconcile the current uncertain attempt from **Report Runs**. Missing or mismatched objects are retained for review and never automatically deleted. Reconciliation finalizes artifact state only; it does not replay email or file-delivery fan-out.
 - **Visual Report Exports:** Configure bar, line, or pie charts from report columns and include them in PDF and Excel exports; Excel workbooks also include a filtered data sheet and a separate chart.
 - **Tabular and Grouped Reports:** Tabular Detail returns selected source records. Grouped Summary groups by selected columns without an aggregate and applies `COUNT`, `SUM`, `AVG`, `MIN`, or `MAX` to aggregated columns; selecting aggregates for every column produces one overall summary row.
 - **Readable PDF Exports:** Wide reports use landscape layout, wrapped cells, and repeated table headers. PDF output is capped to a configured row limit.
@@ -51,20 +51,24 @@ for the current worktree.
 ## Control Plane Accounts and Shared Access Profiles
 
 Control Plane administrators manage accounts at `/control-plane/accounts/`.
-The former `/control-plane/users/` page redirects there. Account creation
-generates the app-facing username; users can sign in with their email address and password.
-Each app-facing username belongs
-to a `ControlPlaneUser` record linked one-to-one to a separate Django auth
-user whose username is an opaque UUID. Existing Django users are left intact
-and can continue to sign in with their existing usernames. If a new
-ControlPlaneUser has the same username as a legacy Django user, the app-facing
-Control Plane account takes precedence at login. Existing Control Plane
-usernames also continue to work; if an identifier matches multiple Control Plane
-accounts (one by username and another by email), login is rejected until the
-ambiguity is resolved.
+Each app-facing username belongs to a `ControlPlaneUser` linked one-to-one to
+a Django auth user with an opaque UUID username. Users sign in with their
+Control Plane username or email and password; unlinked Django accounts cannot
+sign in through the Control Plane form. If an identifier matches multiple
+Control Plane accounts (one by username and another by email), login is
+rejected until the ambiguity is resolved. Users can change their password from
+**My Profile**.
 
-Direct source grants remain available from the account list and combine with
-profile grants. Accounts can also be provisioned from the application environment:
+The current permission model is database-backed and profile-based: Control
+Plane feature actions require the corresponding active
+`ControlPlanePermission`; source actions additionally require the effective
+Viewer, Analyst/Builder, or System Admin grant from an active shared profile.
+Django `is_staff` and `is_superuser` flags do not grant application access.
+Legacy direct-user source grants and their history were removed by migration
+`0061_remove_legacy_source_grants`; access is granted through profiles.
+
+Source access is assigned through profiles. Accounts can also be provisioned
+from the application environment:
 
 ```bash
 python manage.py create_control_plane_user \
@@ -78,12 +82,14 @@ python manage.py create_control_plane_user \
 The command prompts for and validates the password. Repeat `--profile` to
 assign multiple active profiles. Add `--create-profile` to create any missing
 requested profiles; newly created profiles are empty and grant no source
-access or announcement permissions until configured. Use `--staff` only to grant
-global administrator access; ordinary source permissions should be assigned
-through profiles.
+access or feature permissions until configured. To recover account and profile
+administration for an existing active account, run
+`python manage.py recover_control_plane_admin --username USER` and then grant
+the required profiles through the Control Plane. Add `--full-access` to grant
+all active feature permissions and administrator access to all current sources.
 
 Email, first name and last name are required when creating or editing Control
-Plane or legacy users, including self-service profile edits. Email must be
+Plane users, including self-service profile edits. Email must be
 valid; whitespace-only names are rejected. Existing accounts are not modified,
 but missing details must be filled in the next time their profile is edited.
 Non-archived Control Plane email addresses must be unique ignoring case and
@@ -95,22 +101,32 @@ The archived-accounts page can restore an account as inactive if its email is
 not in use. Reactivation is a separate action.
 
 Report email recipients are selected as Control Plane users or shared access
-profiles rather than email addresses. Selection grants access to that report's
-runs started after the user's grant, or after they joined a selected active
-profile, whichever applies. Overlapping grants do not duplicate delivery.
-Inactive or archived users and inactive profiles are skipped at dispatch and
-skipped recipients are recorded in the email audit. Previous free-text email
-recipients are retained as historical configuration but are not sent to; select
-user or profile recipients to enable delivery. Already sent or in-flight email
-cannot be recalled when access is revoked.
+profiles rather than email addresses. Recipients must also have source access
+through an active profile; Viewer access is sufficient and does not grant
+source configuration rights. Access to a run requires it to have started after
+the current grants and profile memberships were created. Overlapping grants do not
+duplicate delivery. Inactive or archived users, inactive profiles, and users
+without source access are skipped at dispatch and recorded in the email audit.
+Previous free-text email recipients are retained as historical configuration
+but are not sent to; select user or profile recipients to enable delivery.
+Already sent or in-flight email cannot be recalled when access is revoked.
+These checks apply to recipient delivery and assigned report list, history,
+download and execution access. Global report visibility is a separate profile
+permission and does not by itself permit running reports. The separate
+**Run all accessible reports** permission allows running reports for granted
+sources without adding the user as an email recipient. The separate `run_reports`
+profile permission permits running a report to which the user is assigned;
+being a recipient does not grant execution permission by itself.
 
 Administrators can create shared permission profiles at
 `/control-plane/access-profiles/` using **Add Access Profile**, assign source-specific Viewer, Analyst, or
 System Admin grants, and assign profiles to multiple Control Plane users.
-Active profile permissions combine with existing direct `UserSourceAccess`
-grants; when more than one grant applies to a source, the most permissive role
-wins. Disabling an account or profile prevents its profile grants from being
-used.
+When more than one active profile grants access to a source, the most permissive
+role wins. Disabling an account or profile prevents its profile grants from
+being used. Old direct-grant records were removed. Staff status alone does not
+grant access, including to
+sources created later. Source creators receive a profile granting access to the
+source they create.
 
 Profiles also offer five explicit announcement grants: **Publish announcements**,
 **Publish across both planes**, **Pin notices**, **Require acknowledgement** and
@@ -133,8 +149,7 @@ used; existing grants to them remain stored when editing other profile settings
 so they can take effect again if the definition is reactivated.
 
 The dashboard greeting uses the Control Plane account's first name or
-app-facing username, with the existing first-name/username fallback for legacy
-Django accounts; internal UUID usernames are not displayed for app accounts.
+app-facing username; internal UUID usernames are not displayed for app accounts.
 
 These grants prepare the planned announcement feature; announcement publishing,
 delivery and inbox screens are not implemented yet. Existing accounts receive
@@ -143,14 +158,14 @@ announcement grant. Cross-plane publishing requires both publishing grants.
 Announcement grants do not change source access or existing administration
 permissions. Profile/grant changes use the existing configuration-history
 mechanism. Operations accounts remain separate and do not inherit Control Plane
-grants; equivalent Operations user/profile management is future work.
+grants.
 
 ---
 
 ## Operations Plane
 
-The Operations Plane has its own login, dashboard, logout, and Admin or
-Support Staff roles. In local development, set `OPERATIONS_HOST` to a hostname
+The Operations Plane has its own login, dashboard, account management and
+permission profiles. In local development, set `OPERATIONS_HOST` to a hostname
 such as `operations.localhost` and include it in `ALLOWED_HOSTS`; Operations is
 then served from that host's `/` route, and Control Plane routes are unavailable
 there. If `OPERATIONS_HOST` is unset, it is available under `/operations/`.
@@ -160,17 +175,37 @@ Operations and may match a Control Plane username; the linked Django user's
 username is an opaque UUID, and Operations accounts do not receive Django
 staff or superuser privileges.
 
+Production deployment requires separate hostnames or one explicitly chosen
+shared-host layout; host-only cookies and HTTPS proxy details are documented
+in [Operations access](./operations_plane/ACCESS.md). The supplied Compose
+application server is for development, not a production TLS deployment.
+Before production use, deploy behind a WSGI/ASGI server and a trusted reverse
+proxy, set secure cookie settings, and coordinate `SECURE_PROXY_SSL_HEADER`
+only with the deployment owner because ReportHub does not currently consume it
+as an environment setting.
+
 Create an Operations account from the application environment:
 
 ```bash
 python manage.py create_operations_user \
   --username support-user \
   --email support@example.com \
-  --role SUPPORT
+  --profile "Support Staff"
 ```
 
-The command prompts for and validates the password. Use `--role ADMIN` for an
-Operations Admin. There is no public registration or in-app account creation.
+The command prompts for and validates the password and assigns an existing
+profile. Initially, the predefined **Operations Admin** profile grants the full Operations
+catalogue; **Support Staff** grants live-log, log-search, saved-search,
+analysis and deletion capabilities, but not source-management or account/profile
+administration. Access comes only from the account's current profile and its
+explicit permissions.
+Administrators can change the predefined profiles.
+Authorized Operations users can manage accounts and profiles only when they hold
+the corresponding `accounts` or `profiles` permission; managers cannot grant
+or take over permissions they do not hold. There is no public registration. See
+[Operations access](./operations_plane/ACCESS.md) for recovery, revocation
+limits and deployment settings.
+Apply Django migrations before restarting the application and workers.
 To keep both app accounts logged in simultaneously in one browser, serve
 Control Plane and Operations on separate subdomains and leave
 `SESSION_COOKIE_DOMAIN` unset so Django issues host-only session cookies. The
@@ -355,8 +390,7 @@ pending and error status remain visible on the page. Unchecking a source drops n
 matching events before export, not existing history or already queued events.
 It does not stop local logging or the service. Choices apply to this Collector,
 including remote senders with matching tags. Removing duplicate file inputs
-does not provide content-based deduplication or exactly-once delivery. Operations user
-management remains future work. Keep existing audit and task records in
+does not provide content-based deduplication or exactly-once delivery. Keep existing audit and task records in
 PostgreSQL as the authoritative history; ClickHouse logs are diagnostic
 evidence, not a complete audit trail.
 
@@ -811,11 +845,12 @@ REPORTHUB_CELERY_CANCELLATION_TEST=1 REPORTHUB_CELERY_RESTRICTED_TEST=1 \
 
 ## Dashboard navigation
 
-Global administrators have separate **CDC**, **Data & Pipelines**, **Operations**,
-**History**, **Governance**, and **Integrations** menus. **CDC** groups table
-rebuilds, execution failures, and resource cleanup; source-scoped users see
-only table rebuilds. Breadcrumbs return to the relevant list or section, with
-the current page shown as the final item.
+Control Plane navigation is menu-gated by active profile permissions rather
+than Django staff/superuser status. Users with the relevant CDC, pipeline,
+Operations, history, governance or integration permissions see the corresponding
+menus. **CDC** groups table rebuilds, execution failures, and resource cleanup;
+its source-scoped lists also respect profile source grants. Breadcrumbs return
+to the relevant list or section, with the current page shown as the final item.
 
 The Recent Email Deliveries widget retains a direct link to the full audit
 page and offers an optional **Filter email deliveries** disclosure for sent,
@@ -826,7 +861,7 @@ empty. Widgets with a single destination retain their direct links.
 
 ## Automated SFTP report delivery
 
-Staff users can manage destinations under **Integrations > Transfer
+Users with integration-management permission can manage destinations under **Integrations > Transfer
 Destinations**. Apply the current control-plane and reports migrations
 using the deployment's migration identity before deploying updated workers.
 Only SFTP is currently supported.
@@ -849,8 +884,8 @@ tests expire after 120 seconds. If the worker never reports back, polling or
 another Test request marks the old attempt failed after five minutes, allowing
 a new attempt.
 **Activate/Deactivate** changes report delivery availability immediately; deactivating
-does not cancel transfers already in progress. Both actions require a staff
-account and a CSRF-protected POST.
+does not cancel transfers already in progress. Both actions require the
+`manage_integrations` profile permission and a CSRF-protected POST.
 
 Configure the hostname or IP (without a scheme or port), port (default 22),
 username, absolute remote directory and server's `SHA256:` host-key fingerprint.
@@ -959,7 +994,6 @@ with `./tests/start_test_dbs.sh` first if your sources depend on it.
 
 ### Optional ScanHub antivirus
 
-ReportHub can use the ScanHub-API antivirus service. ScanHub is optional. If
 `./reporthub-stack.sh start` starts and health-checks the OpenTelemetry
 Collector before starting ScanHub and the remaining ReportHub services. If
 `../ScanHub-API` exists, the script then starts it and wires its settings into
@@ -1148,6 +1182,17 @@ changes; the checks do not enable CDC.
 
 Scheduled ingestion consumes at most `DEFAULT_ETL_BATCH_SIZE` CDC events per Celery task (default `10000`) and then returns so other queued work can run. CDC batches are serialized per source with a Redis lock; concurrent requests are requeued. In CDC mode relational tables with discovered primary keys use Debezium change events; tables without a primary key use bounded full-refresh batches. Batch-mode sources use bounded full refreshes for all tables. Backfills use the same row limit and the dedicated `queue_backfill` queue, and are skipped for CDC sources with primary-key tables because a safe rebuild requires a coordinated CDC snapshot. Celery prefetch is set to 1.
 
+An opt-in isolated probe verifies five batch-mode rows load into ClickHouse in
+three bounded inserts while Kafka is unreachable. It uses a SQLite source and
+calls the task and its continuations locally with dispatch mocked; it does not
+verify a real worker, large tables or each supported source driver. Run it from
+`ReportHub/` with cached images and the existing app container available:
+
+```bash
+REPORTHUB_BATCH_KAFKA_ISOLATION_TEST=1 python3 -m unittest -v \
+  tests.integration.test_batch_kafka_unavailable
+```
+
 Scheduled CDC ingestion, its continuations, and CDC rebuilds use `queue_cdc` on the dedicated `celery_cdc_worker`. Scheduled batch refreshes, keyless CDC refreshes, backfills, and the CDC-to-batch staging task use `queue_backfill` on `celery_batch_worker`. Interactive and legacy `queue_hot` tasks remain on `celery_ux_worker`; `celery_warm_worker` consumes `queue_warm`. Set `CDC_WORKER_CONCURRENCY` and `BATCH_WORKER_CONCURRENCY` in the Compose environment to tune worker slots (default 2 each). Per-source CDC locking still applies; extra slots primarily help different sources.
 
 Administrators can prepare CDC-to-batch staging from the source edit page. This does not switch modes or start cutover, and CDC continues while staging runs. It stages or restages one whole table per task, then revalidates the table list and staged UUIDs and schemas without restaging in the verification task. Checkpoint statuses record staging progress; they are not proof that verification has finished or that a future cutover is safe. A failed or interrupted task needs an explicit retry; there is no automatic crash recovery yet. If dispatch could not be confirmed, check whether a worker is still running before retrying. Administrators can cancel preparation; cancellation is rejected while a staging checkpoint is locked. Cancelling leaves staged tables for manual cleanup and keeps the source in CDC mode. Pending cutover has a separate, restricted abandonment action described below. Active preparation also prevents starting CDC table rebuilds until preparation is cancelled or resolved. Interrupted attempts can leave separate ClickHouse tables for manual cleanup. Long tables hold a checkpoint transaction while staging, and connector streaming and large-table performance still need validation.
@@ -1176,7 +1221,7 @@ Private primitives can exchange or rename one table and finalize metadata after 
 
 A separate experimental generation-publication path copies each staged table to a fresh, uniquely named ClickHouse table and atomically publishes all physical names with the source mode. A retry reserves a different name, so a delayed copy from an earlier attempt cannot become the published generation; old CDC and staging tables are retained. Reports, batch ingestion and CDC paths resolve the stored physical name, falling back to the existing naming convention for unchanged sources. The private executor can select this path with `CDC_TO_BATCH_GENERATION_EXECUTOR_ENABLED`, which defaults to false. It is **not exposed in the UI and must not be enabled for real sources**: it still needs deployment and worker-version coordination, protection against untracked metadata writers and external clients, recovery and end-to-end CDC validation. Do not manually set physical names or call these private functions to switch a real source.
 
-The source edit, toggle and delete routes, source and table Django admin mutations, schema introspection, warehouse field selection, and report configuration writes coordinate with the pending and generation-publication operations using a source-scoped PostgreSQL advisory transaction lock. They reject changes while cutover is pending. Existing source ingestion mode is read-only in Django admin; bulk source and table admin actions require explicit selection rather than "select all" across pages. Introspection holds the advisory lock and source row lock throughout the source scan, so CDC processing for that source can wait for a long scan; source database writes remain online. Unupgraded workers and direct database or ClickHouse clients do not participate and can still cause unsafe effects. These gaps must be resolved before the generation path is safe to expose.
+The source edit, toggle and delete routes, schema introspection, warehouse field selection, and report configuration writes coordinate with the pending and generation-publication operations using a source-scoped PostgreSQL advisory transaction lock. They reject changes while cutover is pending. Introspection holds the advisory lock and source row lock throughout the source scan, so CDC processing for that source can wait for a long scan; source database writes remain online. Unupgraded workers and direct database or ClickHouse clients do not participate and can still cause unsafe effects. These gaps must be resolved before the generation path is safe to expose.
 
 An experimental queued executor contains staging, pending cutover, per-table cutover and finalization orchestration. It is not exposed in the UI and is disabled by default. Even if its flags are enabled, a hard fail-closed deployment-fence check now blocks the executor because worker/client fencing and external-request recovery are not implemented. This check is a safety gate, **not an implementation of fencing**; private primitives must not be invoked for real sources. Tests replace the gate only for isolated prototype validation. Worker rollout, safe recovery and live interruption tests remain required before the source-page switch can be enabled.
 
@@ -1202,13 +1247,13 @@ Deploy queue changes to all producers and workers together. Let active tasks fin
 
 ### Rebuilding one CDC-managed table
 
-For a CDC-managed relational table with a discovered primary key, global administrators can start a rebuild from the table's **Warehouse Field Selection** panel; the **CDC Table Rebuilds** page also lets source-scoped administrators select a connection and start an eligible table rebuild. A confirmation page explains the operation, and the control plane rechecks source access, CDC eligibility, active rebuilds, and active mode transitions before reserving a generation and queueing work on `queue_cdc`. The Django admin no longer has a rebuild action. The task creates a dedicated Debezium connector and Kafka topic generation, loads a staging ClickHouse table, waits for Debezium's successful snapshot notification and drains the snapshot offsets, then cuts over under the normal source-ingestion lock. The **CDC Table Rebuilds** page monitors status and allows authorized users to resume cutover-pending rebuilds. Do not drop or recreate the active ClickHouse table manually.
+For a CDC-managed relational table with a discovered primary key, an account that has the `run_cdc_rebuild` profile permission and System Admin source access can start a rebuild from the table's **Warehouse Field Selection** panel or the **CDC Table Rebuilds** page. A confirmation page explains the operation, and the control plane rechecks source access, CDC eligibility, active rebuilds, and active mode transitions before reserving a generation and queueing work on `queue_cdc`. Django staff/superuser status does not replace these checks. The Django admin no longer has a rebuild action. The task creates a dedicated Debezium connector and Kafka topic generation, loads a staging ClickHouse table, waits for Debezium's successful snapshot notification and drains the snapshot offsets, then cuts over under the normal source-ingestion lock. The **CDC Table Rebuilds** page monitors status and allows authorized users to resume cutover-pending rebuilds. Do not drop or recreate the active ClickHouse table manually.
 
 If a rebuild remains **Cutover pending**, inspect its `last_error`, resolve the underlying problem, and use **Resume cutover** on the **CDC Table Rebuilds** page. Starting a new rebuild is blocked while an active generation exists. If ClickHouse already exchanged the table, normal CDC ingestion for the source fails safely until the rebuild is resumed; it does not automatically retry a failed rebuild. A source lock left by an interrupted worker may take up to 15 minutes to expire. After a worker crash, an immediate retry may fail to acquire Kafka partitions until the previous consumer's group session expires; retry once the group has rebalanced.
 
 After a successful exchange, the prior ClickHouse table remains under the rebuild record's `staging_table` name; it is not automatically removed. Superseded per-table connectors and connectors created by failed rebuilds are also retained, potentially still running and producing Kafka events. This can consume connector capacity and Kafka storage; PostgreSQL replication slots may retain WAL even if a connector stops. Monitor connector health, Kafka retention and disk usage.
 
-The control plane's **CDC Resource Cleanup** page provides a staff-only, two-stage workflow for resources belonging to recorded rebuild generations. Its searchable, paginated source list can be filtered by active/inactive status and shows sources with completed or failed generations or cleanup activity, including blocked sources. Eligibility is checked when a source is opened. Open a source to select a generation for read-only inventory; the resulting attempt page contains the resource details and explicit cleanup confirmation. The source page shows up to 50 eligible generations and the 20 most recent attempts; unresolved uncertain attempts remain visible separately and link to their detailed warnings and controls. It runs on the dedicated `queue_maintenance` worker, rechecks generation ownership and eligibility before each deletion, records per-resource outcomes, and stops on errors. An interrupted or failed deletion blocks further cleanup for that source if its outcome may be uncertain. An administrator may explicitly accept the risk for each failed uncertain attempt by typing the source name, providing a reason and acknowledging potential data loss. The action and administrator are audited; it does not stop or prove termination of the old request, which could later delete a recreated resource. Investigate and isolate the old worker and request path before deciding. Existing inventories are invalidated; a fresh inventory and separate cleanup confirmation are required, but a fresh inventory is not proof of safety. Interrupted read-only inventories can be scanned again. The workflow never retries or deletes resources automatically. Legacy resources without a durable rebuild-generation record are not inferred as candidates. Cleanup uses the configured runtime identities and will fail visibly if they lack the required privileges; it does not elevate permissions.
+The control plane's **CDC Resource Cleanup** page provides a profile-permissioned, two-stage workflow for resources belonging to recorded rebuild generations. The `view_cdc_cleanup` permission is required to view the searchable, paginated source list and recorded attempts; `manage_cdc_cleanup` plus System Admin access to the source is required to operate cleanup. The source list can be filtered by active/inactive status and shows sources with completed or failed generations or cleanup activity, including blocked sources. Eligibility is checked when a source is opened. Open a source to select a generation for read-only inventory; the resulting attempt page contains the resource details and explicit cleanup confirmation. The source page shows up to 50 eligible generations and the 20 most recent attempts; unresolved uncertain attempts remain visible separately and link to their detailed warnings and controls. It runs on the dedicated `queue_maintenance` worker, rechecks generation ownership and eligibility before each deletion, records per-resource outcomes, and stops on errors. An interrupted or failed deletion blocks further cleanup for that source if its outcome may be uncertain. A user with the required permissions may explicitly accept the risk for each failed uncertain attempt by typing the source name, providing a reason and acknowledging potential data loss. The action and administrator are audited; it does not stop or prove termination of the old request, which could later delete a recreated resource. Investigate and isolate the old worker and request path before deciding. Existing inventories are invalidated; a fresh inventory and separate cleanup confirmation are required, but a fresh inventory is not proof of safety. Interrupted read-only inventories can be scanned again. The workflow never retries or deletes resources automatically. Legacy resources without a durable rebuild-generation record are not inferred as candidates. Cleanup uses the configured runtime identities and will fail visibly if they lack the required privileges; it does not elevate permissions.
 
 Migration `0048` reconciles historical cleanup-field defaults; `0049` conservatively marks existing failed and running cleanup attempts uncertain, including past read-only failures. Deploy `0049` only after stopping and draining all old cleanup workers; old code can ignore the marker. Do not roll back to old workers while cleanup is in use. Source deletion in the control plane and source/table deletion in Django admin are blocked while a cleanup is queued, running or unresolved without a risk override. The override permits deletion through those paths. This is not a database-level fence: direct record deletion, metadata changes, or duplicate and recreated source profiles can bypass it. Do not delete records or recreate a source to bypass a block. Disposable connector, PostgreSQL, Kafka and ClickHouse probes cover read-only inventory, confirmed deletion, an active Kafka group, a PostgreSQL slot permission denial, and a ClickHouse DROP permission denial using kafka-python 3.0.13; 2.x client responses are covered by mocks. These deletion probes mock Celery dispatch and run the service directly. Real solo-worker probes hold a read-only request or a connector DELETE. In the DELETE case, the worker was killed, an administrator accepted the risk, and a fresh inventory saw the connector present; the earlier DELETE then executed. Other permission failures and safe recovery from uncertain deletion requests remain unverified. Do not use cleanup against production or shared resources until those cases are validated. Never remove resources belonging to an active connector or an unfinished rebuild.
 
@@ -1246,7 +1291,9 @@ Then edit the Oracle source profile and save the CDB/PDB values and, if needed, 
 
 If running Django or Celery directly on the host while Kafka and Connect remain in Compose, use `KAFKA_BOOTSTRAP_SERVERS=localhost:9092` and `KAFKA_CONNECT_URL=http://localhost:8083` for that host process; keep `KAFKA_CONNECT_BOOTSTRAP_SERVERS=kafka:9092` because Debezium Connect itself still uses the Docker-network broker address. Do not put the host-only `localhost` values in a shared `.env` file used to configure Compose containers: inside a container, `localhost` points back to that container. The bundled single-node Kafka configuration is for local development; production deployments should use a secured, replicated Kafka cluster and Connect workers, then set the broker and REST addresses to the endpoints reachable from each service.
 
-After source schema sync discovers a relational primary key, scheduled ingestion registers or updates one Debezium connector per source. Debezium performs an initial snapshot, then tails native database change streams/logs. Events are inserted into ClickHouse `ReplacingMergeTree` tables; each event's Kafka offset is its replacement version, and delete events create tombstones that ReportHub filters from report queries. A key remains on one Kafka partition, so its offsets preserve row-change order without relying on source clock precision. Kafka offsets are committed only after the ClickHouse batch succeeds, so a retry may replay records; ClickHouse replacement semantics make replays idempotent. Debezium and the source database must retain enough log data to cover connector outages.
+After source schema sync discovers a relational primary key, scheduled ingestion registers or updates one Debezium connector per source. Debezium performs an initial snapshot, then tails native database change streams/logs. Events are inserted into ClickHouse `ReplacingMergeTree` tables; each event's Kafka offset is its replacement version, and delete events create tombstones that ReportHub filters from report queries. Offsets preserve row-change order only while a key remains on the same Kafka partition and the topic's offset history remains intact. Increasing a topic's partition count can remap a key to another partition, where offsets are not comparable: older data can then win over newer updates or deletes. ReportHub does not currently detect or recover this condition. Do not change CDC topic partition counts or recreate topics in place; a changed partition count or lost topic history requires investigation and a coordinated recovery, not just a consumer restart. The bundled broker defaults to three partitions; changing this default does not change existing topics or repair their data. Kafka offsets are committed only after the ClickHouse batch succeeds, so a retry may replay records; ClickHouse replacement semantics make replays idempotent within an intact ordering history. Debezium and the source database must retain enough log data to cover connector outages.
+
+CDC ingestion and rebuild consumers check partition assignments and retained Kafka offset bounds before writing. An out-of-retention committed offset, an unavailable rebuild checkpoint, or a missing committed offset when the beginning of the topic is no longer retained stops the batch instead of silently resuming at the earliest available record. For groups without an initial rebuild checkpoint, mixed committed and missing offsets within one topic also stop the batch; this can indicate a partition change or expired group offsets. A wholly new topic with no committed offsets can still start if its history is retained. The check cannot establish past partition history, detect a change after the check or detect changes after all offsets have been committed; it is not a fence against racing retention, topic recreation, or stale workers. Investigate and recover missing history before resuming.
 
 If a connector or task has failed, the next scheduled ingestion attempts one restart without resetting its offsets. If it does not recover within 30 seconds, ingestion fails and the Kafka Connect and source database logs should be checked. Connector and task states alone do not prove that source changes have reached ClickHouse.
 
@@ -1269,7 +1316,7 @@ CDC is not zero-overhead: it uses source log/stream capacity, Kafka storage, con
 
 Administrators can view recent CDC execution failures on the dashboard and open **CDC Execution Failures** for a searchable, paginated history. Search covers source name, database type, task ID, and recorded error. The dashboard widget can be hidden under **Customize Widgets**. Entries record the source, time, task ID, and exception type; use the task ID to locate details in the ETL worker logs. Entries represent failures recorded after this feature is deployed, not the current health of a connector or older executions.
 
-The **CDC Table Rebuilds** page in the Control Plane lists authorized connections, then their CDC-managed tables and any tables with rebuild history. Both lists are searchable and paginated. The connection list shows whether each connection is active and can be filtered by that status; this is not a connectivity check. Each table shows its most recently requested rebuild's recorded status and links to a searchable, paginated history, where each row is one rebuild attempt with its details and required attention. Search and the status dropdown filter that table's history; **Clear** resets both. Recorded status does not establish that a worker is currently running. Staff and superusers can monitor all sources; other users see only sources assigned to them, and only source-scoped **System Admin** users or global administrators can resume a rebuild in **Cutover pending**. Other statuses cannot be resumed from this page. Rebuild checkpoints remain read-only in Django admin.
+The **CDC Table Rebuilds** page in the Control Plane requires `view_cdc` and lists only sources granted through active profile memberships. Both connection and table lists are searchable and paginated. The connection list shows whether each connection is active and can be filtered by that status; this is not a connectivity check. Each table shows its most recently requested rebuild's recorded status and links to a searchable, paginated history, where each row is one rebuild attempt with its details and required attention. Search and the status dropdown filter that table's history; **Clear** resets both. Recorded status does not establish that a worker is currently running. Only a viewer of the source can monitor its rebuild; starting or resuming a rebuild requires `run_cdc_rebuild` and System Admin source access. Other statuses cannot be resumed from this page. Rebuild checkpoints remain read-only in Django admin.
 
 The warehouse field selections saved in **Warehouse Mapping** control the ClickHouse columns. Batch-mode sources and CDC-mode relational tables without a discovered primary key use scheduled bounded full refreshes. Full-refresh backfills are rejected for CDC sources containing a primary-key table: replacing a CDC table while changes continue would require a coordinated Debezium snapshot and offset barrier to avoid losing updates. New columns are added to CDC-managed warehouse tables, but existing rows are not repopulated; use a coordinated Debezium snapshot before relying on newly selected fields for historical data.
 

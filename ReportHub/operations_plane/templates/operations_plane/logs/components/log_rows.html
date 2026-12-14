@@ -1,0 +1,31 @@
+{% for row in rows %}
+<tr class="align-top transition hover:bg-slate-800/60" data-log-event="{{ row.event_id }}" data-ingested-at="{{ row.ingested_at|date:'c' }}">
+    <td class="whitespace-nowrap px-4 py-3 font-mono text-[11px] text-slate-400">{{ row.event_time|date:"M j, H:i:s.u" }}</td>
+    <td class="px-4 py-3">
+        <span class="inline-flex rounded-full px-2 py-1 text-[10px] font-extrabold uppercase
+            {% if row.severity == 'CRITICAL' or row.severity == 'ERROR' %}border border-rose-500/30 bg-rose-500/10 text-rose-300
+            {% elif row.severity == 'WARNING' %}border border-amber-500/30 bg-amber-500/10 text-amber-300
+            {% else %}border border-slate-700 bg-slate-800 text-slate-300{% endif %}">{{ row.severity }}</span>
+        {% if row.partial_id %}<span class="mt-2 block text-[10px] font-semibold text-amber-300">Transport fragment</span>{% endif %}
+    </td>
+    <td class="px-4 py-3 text-slate-400">{{ row.source_label }}</td>
+    <td class="px-4 py-3">
+        <div class="font-semibold text-slate-200">{{ row.service|default:"unknown" }}</div>
+        {% if row.queue or row.task_name or row.task_id %}
+        <details class="mt-2 text-[10px] text-slate-400">
+            <summary class="cursor-pointer text-indigo-300">Job details</summary>
+            {% if row.worker %}<p class="mt-1">{{ row.worker }}</p>{% endif %}
+            {% if row.queue %}<p class="mt-1">{{ row.queue }}</p>{% endif %}
+            {% if row.task_name %}<p class="mt-1">{{ row.task_name }}</p>{% endif %}
+            {% if row.task_id and operations_permissions.search_logs %}<a class="mt-1 inline-block break-all text-indigo-300 hover:underline" href="{{ row.task_url }}">{{ row.task_id|truncatechars:18 }} - timeline</a>{% endif %}
+        </details>
+        {% endif %}
+    </td>
+    <td class="max-w-3xl px-4 py-3 text-slate-300">
+        <div class="whitespace-pre-wrap break-words leading-5">{{ row.message_preview }}</div>
+        {% if operations_permissions.live_logs or operations_permissions.search_logs %}<button type="button" class="mt-2 text-[11px] font-semibold text-indigo-300 hover:text-indigo-200 hover:underline" data-log-detail="{{ row.detail_url }}">
+            {% if row.message_truncated %}View full message{% else %}Event details{% endif %}
+        </button>{% elif row.message_truncated %}<details><summary>View saved message</summary><pre class="whitespace-pre-wrap break-words">{{ row.message }}</pre></details>{% endif %}
+    </td>
+</tr>
+{% endfor %}

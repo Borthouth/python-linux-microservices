@@ -260,23 +260,6 @@ class CdcExecutionFailure(models.Model):
     error_message = models.TextField()
 
 
-class UserSourceAccess(TimeStampedAuditedModel):
-    """Layer 1 Security: Maps users to specific Source Profiles with assigned roles."""
-    user = models.ForeignKey(User, on_delete=models.CASCADE, related_name='source_access')
-    source = models.ForeignKey(SourceProfile, on_delete=models.CASCADE, related_name='user_access')
-    role = models.CharField(max_length=20, choices=Role.choices, default=Role.VIEWER)
-    assigned_at = models.DateTimeField(auto_now_add=True)
-
-    class Meta:
-        unique_together = ('user', 'source')
-
-    def __str__(self):
-        return f"{self.user.username} -> {self.source.name} [{self.role}]"
-
-    def get_audit_display_name(self):
-        return f"Access: {self.user.username} &rarr; {self.source.name}"
-
-
 class ControlPlaneUser(TimeStampedAuditedModel):
     auth_user = models.OneToOneField(
         settings.AUTH_USER_MODEL,

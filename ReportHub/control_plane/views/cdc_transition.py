@@ -3,7 +3,7 @@ from uuid import UUID
 
 import clickhouse_connect
 from django.conf import settings
-from django.contrib.auth.decorators import login_required, user_passes_test
+from django.contrib.auth.decorators import login_required
 from django.contrib import messages
 from django.db import DatabaseError, transaction
 from django.shortcuts import get_object_or_404, redirect, render
@@ -21,7 +21,8 @@ from control_plane.metadata_guard import (
 from control_plane.models import CdcToBatchTableCheckpoint, CdcToBatchTransition, SourceProfile
 from control_plane.models import IngestionMode
 from control_plane.views import sources
-from control_plane.views.sources import is_admin
+from control_plane.access import profile_permission_required, source_role_required
+from control_plane.models import Role
 from etl.cdc_to_batch import prepare_cdc_to_batch_transition
 from etl.cdc import _clickhouse_table_uuid
 from etl.tasks import stage_cdc_to_batch_transition_task
@@ -33,45 +34,49 @@ logger = logging.getLogger(__name__)
 
 
 @login_required
-@user_passes_test(is_admin)
+@profile_permission_required("manage_sources")
+@source_role_required(Role.ADMIN)
 def source_edit_with_metadata_guard(request, pk):
     if request.method != "POST":
-        return sources.source_edit_view(request, pk)
+        return sources.source_edit_view(request, pk=pk)
     try:
         with source_metadata_write_guard(pk):
-            return sources.source_edit_view(request, pk)
+            return sources.source_edit_view(request, pk=pk)
     except SourceMetadataCutoverPending as exc:
         messages.error(request, str(exc))
         return redirect("control_plane:source_edit", pk=pk)
 
 
 @login_required
-@user_passes_test(is_admin)
+@profile_permission_required("manage_sources")
+@source_role_required(Role.ADMIN)
 def source_toggle_with_metadata_guard(request, pk):
     try:
         with source_metadata_write_guard(pk):
-            return sources.source_toggle_active_view(request, pk)
+            return sources.source_toggle_active_view(request, pk=pk)
     except SourceMetadataCutoverPending as exc:
         messages.error(request, str(exc))
         return redirect("control_plane:source_list")
 
 
 @login_required
-@user_passes_test(is_admin)
+@profile_permission_required("manage_sources")
+@source_role_required(Role.ADMIN)
 def source_delete_with_metadata_guard(request, pk):
     if request.method != "POST":
-        return sources.source_delete_view(request, pk)
+        return sources.source_delete_view(request, pk=pk)
     try:
         with source_metadata_write_guard(pk):
             guard_source_cleanup_deletion(pk)
-            return sources.source_delete_view(request, pk)
+            return sources.source_delete_view(request, pk=pk)
     except (SourceMetadataCutoverPending, SourceMetadataCleanupPending) as exc:
         messages.error(request, str(exc))
         return redirect("control_plane:source_edit", pk=pk)
 
 
 @login_required
-@user_passes_test(is_admin)
+@profile_permission_required("view_cdc")
+@source_role_required()
 @require_GET
 def source_cdc_to_batch_status_view(request, pk):
     profile = get_object_or_404(SourceProfile, pk=pk)
@@ -82,7 +87,8 @@ def source_cdc_to_batch_status_view(request, pk):
 
 
 @login_required
-@user_passes_test(is_admin)
+@profile_permission_required("manage_cdc_transition")
+@source_role_required(Role.ADMIN)
 @require_POST
 def source_cdc_to_batch_staging_view(request, pk):
     profile = get_object_or_404(SourceProfile, pk=pk)

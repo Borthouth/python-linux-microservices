@@ -1,0 +1,16 @@
+<div class="overflow-x-auto rounded-2xl border border-slate-800">
+    <table class="w-full min-w-[980px] text-left text-xs">
+        <thead class="bg-slate-950/70 text-[10px] uppercase tracking-wide text-slate-500">
+            <tr>
+                <th class="px-4 py-3 font-semibold">Time</th>
+                <th class="px-4 py-3 font-semibold">Level</th>
+                <th class="px-4 py-3 font-semibold">Source</th>
+                <th class="px-4 py-3 font-semibold">Service</th>
+                <th class="px-4 py-3 font-semibold">Message</th>
+            </tr>
+        </thead>
+        <tbody class="divide-y divide-slate-800 bg-slate-900/40" {% if live %}data-live-rows{% endif %}>
+            {% include "operations_plane/logs/components/log_rows.html" with rows=rows %}
+        </tbody>
+    </table>
+</div>
