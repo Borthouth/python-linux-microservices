@@ -12,11 +12,17 @@ from uuid import uuid4
 import clickhouse_connect
 import sqlalchemy as sa
 from django.conf import settings
+from django.contrib.auth import get_user_model
 from django.db import close_old_connections
 from django.test import SimpleTestCase, TransactionTestCase, override_settings
+from django.urls import reverse
 from kafka.admin import KafkaAdminClient
 
-from control_plane.models import DbChoice, IngestionMode, SourceField, SourceProfile, SourceTable
+from control_plane.models import (
+    ControlPlanePermission, ControlPlaneProfile, ControlPlaneProfileMembership,
+    ControlPlaneProfilePermission, ControlPlaneProfileSourceAccess, ControlPlaneUser,
+    DbChoice, IngestionMode, Role, SourceField, SourceProfile, SourceTable,
+)
 from etl.cdc import _connect_request, _connector_name, _topic_name, build_debezium_connector_config
 from etl.cdc_to_batch import (
     _copy_cdc_to_batch_generation,
@@ -25,7 +31,7 @@ from etl.cdc_to_batch import (
     prepare_cdc_to_batch_transition,
     stage_cdc_to_batch_table,
 )
-from etl.tasks import ingest_source_to_clickhouse_task
+from etl.tasks import ingest_source_to_clickhouse_task, stage_cdc_to_batch_transition_task
 from reports.cutover_guard import report_query_guard
 from reports.models import ReportDefinition
 from reports.query_builder import (
@@ -257,6 +263,42 @@ class CdcToBatchPostgresStreamTest(TransactionTestCase):
                 resume_stage.set()
             checkpoint = staging.result(timeout=60)
         self.assertEqual(self._report_rows(report), [(1, "updated"), (3, "inserted")])
+        with self.assertRaisesRegex(RuntimeError, "staged data differs"):
+            _mark_cdc_to_batch_cutover_pending(transition.pk)
+        admin = get_user_model().objects.create_user(username="stream-restage-admin")
+        account = ControlPlaneUser.objects.create(auth_user=admin, username="stream-restage-admin")
+        profile = ControlPlaneProfile.objects.create(name="Stream restage")
+        ControlPlaneProfileMembership.objects.create(user=account, profile=profile)
+        for code in ("manage_cdc_transition", "manage_sources"):
+            ControlPlanePermission.objects.get_or_create(
+                code=code, defaults={"name": code, "category": "Tests"},
+            )
+            ControlPlaneProfilePermission.objects.create(profile=profile, permission_id=code)
+        ControlPlaneProfileSourceAccess.objects.create(
+            profile=profile, source=self.source, role=Role.ADMIN,
+        )
+        self.client.force_login(admin)
+        with patch("control_plane.views.cdc_transition.stage_cdc_to_batch_transition_task.apply_async") as enqueue:
+            response = self.client.post(
+                reverse("control_plane:source_cdc_to_batch_staging", args=[self.source.pk]),
+                {"action": "restage", "confirm": "yes", "transition": str(transition.generation)},
+                follow=True,
+            )
+        self.assertContains(response, "Fresh batch staging queued")
+        enqueue.assert_called_once_with(args=[transition.pk], queue="queue_backfill")
+        previous_stage = checkpoint.staging_table
+
+        def restage_transition(transition_pk):
+            with patch("etl.tasks.stage_cdc_to_batch_transition_task.apply_async") as continuation:
+                stage_cdc_to_batch_transition_task.apply(args=[transition_pk], throw=True).get()
+                continuation.assert_called_once()
+
+        self._record_created_tables(restage_transition, transition.pk)
+        stage_cdc_to_batch_transition_task.apply(args=[transition.pk], throw=True).get()
+        checkpoint.refresh_from_db()
+        transition.refresh_from_db()
+        self.assertNotEqual(checkpoint.staging_table, previous_stage)
+        self.assertIsNotNone(transition.staging_verified_at)
         _mark_cdc_to_batch_cutover_pending(transition.pk)
         skipped = ingest_source_to_clickhouse_task.apply(
             args=[self.source.pk], kwargs={"origin_mode": IngestionMode.CDC}, throw=True
@@ -273,18 +315,18 @@ class CdcToBatchPostgresStreamTest(TransactionTestCase):
         name = quote_clickhouse_identifier(candidate.generation_table)
         self.assertEqual(
             self.ch.query(f"SELECT id, value FROM {name} ORDER BY id").result_rows,
-            [(1, "original"), (2, "delete-me")],
+            [(1, "updated"), (3, "inserted")],
         )
-        self.assertEqual(self._report_rows(report), [(1, "original"), (2, "delete-me")])
+        self.assertEqual(self._report_rows(report), [(1, "updated"), (3, "inserted")])
         self.ch.insert(
             old_table, [[1, "late-old-write", 2**50, 0]],
             column_names=["id", "value", "_cdc_version", "_cdc_deleted"],
         )
         self.assertEqual(
             self.ch.query(f"SELECT id, value FROM {name} ORDER BY id").result_rows,
-            [(1, "original"), (2, "delete-me")],
+            [(1, "updated"), (3, "inserted")],
         )
-        self.assertEqual(self._report_rows(report), [(1, "original"), (2, "delete-me")])
+        self.assertEqual(self._report_rows(report), [(1, "updated"), (3, "inserted")])
         with self.assertRaisesRegex(RuntimeError, "different source mode"):
             ingest_source_to_clickhouse_task.apply(
                 args=[self.source.pk], kwargs={"origin_mode": IngestionMode.CDC}, throw=True

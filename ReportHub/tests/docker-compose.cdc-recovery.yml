@@ -1,0 +1,27 @@
+services:
+  mysql:
+    image: mysql:8.0
+    environment:
+      MYSQL_ROOT_PASSWORD: ${CLEANUP_TEST_PASSWORD:?Required isolated test password}
+      MYSQL_ROOT_HOST: "%"
+      MYSQL_DATABASE: recovery_test
+    command:
+      - --server-id=1
+      - --log-bin=mysql-bin
+      - --binlog-format=ROW
+      - --binlog-row-image=FULL
+    tmpfs:
+      - /var/lib/mysql
+    healthcheck:
+      test: ["CMD-SHELL", "mysqladmin ping -h localhost --silent"]
+      interval: 3s
+      timeout: 5s
+      retries: 60
+
+  probe:
+    entrypoint: ["python", "tests/integration/cdc_mysql_recovery_probe.py"]
+    environment:
+      CLEANUP_TEST_PASSWORD: ${CLEANUP_TEST_PASSWORD:?Required isolated test password}
+    depends_on:
+      mysql:
+        condition: service_healthy

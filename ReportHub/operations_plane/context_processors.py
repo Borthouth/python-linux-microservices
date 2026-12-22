@@ -5,6 +5,7 @@ from operations_plane.models import OperationsPermission
 def tailwind_cdn(request):
     account = getattr(request, 'operations_user', None)
     return {
+        'operations_user': account,
         'operations_tailwind_cdn_enabled': settings.DEBUG,
         'operations_permissions': {
             key: bool(account and account.has_permission(key))

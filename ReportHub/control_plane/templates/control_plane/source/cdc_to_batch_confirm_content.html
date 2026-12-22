@@ -5,6 +5,8 @@
             Prepare batch staging tables for {{ profile.name }}? This uses source and ClickHouse resources.
         {% elif action == 'retry' %}
             Retry batch staging for {{ profile.name }}? Check that a previous staging task is no longer running.
+        {% elif action == 'restage' %}
+            Create fresh staging tables for {{ profile.name }}? Existing staging tables will be retained. Check that a previous staging task is no longer running.
         {% elif action == 'abandon_pending' %}
             Abandon the pending cutover for {{ profile.name }}? This is only allowed if no table exchange has occurred or is uncertain. Staging and generation tables will be retained.
         {% else %}

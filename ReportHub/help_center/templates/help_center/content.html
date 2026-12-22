@@ -1,0 +1,41 @@
+<div class="space-y-6">
+    {% if error %}<p role="alert" class="rounded-xl border border-rose-500/30 bg-rose-950/40 px-4 py-3 text-sm text-rose-200">{{ error }}</p>{% endif %}
+    <form method="get" class="flex flex-col items-stretch gap-3 sm:flex-row sm:items-center">
+        <label for="help-search" class="sr-only">Search guides</label>
+        <div class="flex w-full min-w-0 flex-1 items-center gap-2 rounded-xl border border-slate-800 bg-slate-900 px-4 py-2 focus-within:border-indigo-500">
+            <input id="help-search" name="q" value="{{ query }}" maxlength="200" placeholder="Search guides and fixes" class="min-w-0 flex-1 bg-transparent text-sm text-white focus:outline-none">
+            {% if query %}
+            <span class="shrink-0 text-xs text-slate-400">
+                <span class="sr-only">Search mode: </span>{% if suggested is not None %}AI-assisted{% elif error %}AI failed{% else %}Standard search{% endif %}
+            </span>
+            {% endif %}
+        </div>
+        {% if query %}<a href="." class="rounded-xl border border-slate-700 bg-slate-800 px-4 py-2 text-center text-xs font-medium text-slate-200 shadow-sm hover:bg-slate-700">Clear</a>{% endif %}
+        <button type="submit" class="rounded-xl bg-indigo-600 px-4 py-2 text-xs font-medium text-white shadow-sm hover:bg-indigo-500">Search</button>
+        {% if can_ask_ai %}
+        <button type="submit" formmethod="post" name="csrfmiddlewaretoken" value="{{ csrf_token }}" class="rounded-xl border border-amber-500/30 bg-amber-500/10 px-4 py-2 text-sm font-semibold text-amber-200 hover:bg-amber-500/20">Use AI</button>
+        {% endif %}
+    </form>
+    {% if can_ask_ai %}
+    <p class="text-sm text-slate-400">Use AI optionally to select from guides you can access; it does not diagnose your system or perform actions. Do not include passwords, logs or sensitive data.</p>
+    {% endif %}
+    {% if suggested is not None %}
+    <section class="space-y-3">
+        <h2 class="text-lg font-semibold text-white">AI-suggested guides</h2>
+        <p class="text-sm text-slate-400">Suggestions may be incorrect. Review the guide and verify the problem before taking action.</p>
+        {% for guide in suggested %}
+            {% include "help_center/guide.html" %}
+        {% empty %}
+            <p class="text-sm text-slate-400">No suitable guide was found. Try searching or asking an administrator.</p>
+        {% endfor %}
+    </section>
+    {% endif %}
+    <section class="space-y-3">
+        <h2 class="text-lg font-semibold text-white">{% if query %}Search results{% else %}Available guides{% endif %}</h2>
+        {% for guide in guides %}
+            {% include "help_center/guide.html" with anchor=True %}
+        {% empty %}
+            <p class="text-sm text-slate-400">No guides match your search or permissions.</p>
+        {% endfor %}
+    </section>
+</div>

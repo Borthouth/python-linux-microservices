@@ -1024,6 +1024,96 @@ class CdcToBatchSourceStatusTests(TestCase):
         self.assertEqual(enqueue.call_count, 2)
         self.assertEqual(enqueue.call_args.kwargs["args"], [transition.pk])
 
+    @patch("control_plane.views.cdc_transition.stage_cdc_to_batch_transition_task.apply_async")
+    def test_restage_resets_checkpoints_and_retains_existing_table(self, enqueue):
+        transition = CdcToBatchTransition.objects.create(
+            source=self.source, staging_verified_at=timezone.now(), last_error="stale"
+        )
+        checkpoint = CdcToBatchTableCheckpoint.objects.create(
+            transition=transition, source_table=self.table, staging_table="old-stage",
+            staging_uuid="old-uuid", staging_row_count=1,
+            status=CdcToBatchTableCheckpoint.Status.STAGED,
+            active_table_checked=True, active_uuid_before="active-uuid",
+        )
+        data = {"action": "restage", "transition": str(transition.generation)}
+        confirmation = self.client.post(self.staging_url, data)
+        self.assertContains(confirmation, "Create fresh staging tables")
+        checkpoint.refresh_from_db()
+        self.assertEqual(checkpoint.status, CdcToBatchTableCheckpoint.Status.STAGED)
+
+        response = self.client.post(self.staging_url, {**data, "confirm": "yes"}, follow=True)
+        self.assertContains(response, "Fresh batch staging queued")
+        checkpoint.refresh_from_db()
+        transition.refresh_from_db()
+        self.source.refresh_from_db()
+        self.assertEqual(checkpoint.status, CdcToBatchTableCheckpoint.Status.PENDING)
+        self.assertEqual(checkpoint.staging_table, "old-stage")
+        self.assertEqual(checkpoint.staging_uuid, "old-uuid")
+        self.assertFalse(checkpoint.active_table_checked)
+        self.assertEqual(checkpoint.active_uuid_before, "")
+        self.assertIsNone(transition.staging_verified_at)
+        self.assertEqual(self.source.ingestion_mode, IngestionMode.CDC)
+        enqueue.assert_called_once_with(args=[transition.pk], queue="queue_backfill")
+
+    @patch("control_plane.views.cdc_transition.stage_cdc_to_batch_transition_task.apply_async")
+    def test_restage_rejects_stale_or_unsafe_transition(self, enqueue):
+        transition = CdcToBatchTransition.objects.create(source=self.source)
+        checkpoint = CdcToBatchTableCheckpoint.objects.create(
+            transition=transition, source_table=self.table, staging_table="stage",
+            status=CdcToBatchTableCheckpoint.Status.STAGED, generation_table="candidate",
+        )
+        data = {"action": "restage", "confirm": "yes", "transition": str(transition.generation)}
+        for generation_table, generation_uuid, inflight, status in (
+            ("candidate", "", False, CdcToBatchTableCheckpoint.Status.STAGED),
+            ("", "unexpected", False, CdcToBatchTableCheckpoint.Status.STAGED),
+            ("", "", True, CdcToBatchTableCheckpoint.Status.STAGED),
+            ("", "", False, CdcToBatchTableCheckpoint.Status.CUTOVER),
+        ):
+            with self.subTest(status=status, table=generation_table, uuid=generation_uuid, inflight=inflight):
+                checkpoint.generation_table = generation_table
+                checkpoint.generation_uuid = generation_uuid
+                checkpoint.cutover_command_inflight = inflight
+                checkpoint.status = status
+                checkpoint.save(update_fields=[
+                    "generation_table", "generation_uuid", "cutover_command_inflight", "status",
+                ])
+                self.assertContains(
+                    self.client.post(self.staging_url, data, follow=True), "cannot be restaged"
+                )
+                checkpoint.refresh_from_db()
+                self.assertEqual(checkpoint.status, status)
+        checkpoint.status = CdcToBatchTableCheckpoint.Status.STAGED
+        checkpoint.save(update_fields=["status"])
+        self.source.db_type = DbChoice.MONGODB
+        self.source.save(update_fields=["db_type"])
+        self.assertContains(self.client.post(self.staging_url, data, follow=True), "cannot be restaged")
+        data["transition"] = str(uuid4())
+        self.assertContains(
+            self.client.post(self.staging_url, data, follow=True), "The staging transition changed."
+        )
+        enqueue.assert_not_called()
+
+    @patch("control_plane.views.cdc_transition.logger")
+    @patch("control_plane.views.cdc_transition.stage_cdc_to_batch_transition_task.apply_async")
+    def test_restage_dispatch_failure_preserves_pending_checkpoint(self, enqueue, logger):
+        transition = CdcToBatchTransition.objects.create(source=self.source)
+        checkpoint = CdcToBatchTableCheckpoint.objects.create(
+            transition=transition, source_table=self.table, staging_table="old-stage",
+            status=CdcToBatchTableCheckpoint.Status.STAGED,
+        )
+        enqueue.side_effect = RuntimeError("sensitive broker details")
+        response = self.client.post(self.staging_url, {
+            "action": "restage", "confirm": "yes", "transition": str(transition.generation),
+        }, follow=True)
+        self.assertContains(response, "Staging dispatch could not be confirmed")
+        self.assertNotContains(response, "sensitive broker details")
+        checkpoint.refresh_from_db()
+        transition.refresh_from_db()
+        self.assertEqual(checkpoint.status, CdcToBatchTableCheckpoint.Status.PENDING)
+        self.assertEqual(checkpoint.staging_table, "old-stage")
+        self.assertIn("dispatch could not be confirmed", transition.last_error)
+        logger.exception.assert_called_once()
+
     @patch("control_plane.views.cdc_transition.logger")
     @patch("control_plane.views.cdc_transition.stage_cdc_to_batch_transition_task.apply_async")
     def test_publish_failure_retains_transition_and_displays_error(self, enqueue, logger):
@@ -1068,7 +1158,7 @@ class CdcToBatchSourceStatusTests(TestCase):
         })
         self.client.post(self.staging_url, {"action": "start", "confirm": "yes"})
         current = self.source.cdc_to_batch_transitions.get(status=CdcToBatchTransition.Status.PREPARING)
-        for action in ("retry", "cancel"):
+        for action in ("retry", "restage", "cancel"):
             response = self.client.post(self.staging_url, {
                 "action": action, "confirm": "yes", "transition": str(old.generation),
             }, follow=True)
@@ -1080,7 +1170,7 @@ class CdcToBatchSourceStatusTests(TestCase):
     @patch("control_plane.views.cdc_transition.stage_cdc_to_batch_transition_task.apply_async")
     def test_missing_or_invalid_transition_cannot_retry_or_cancel(self, enqueue):
         transition = CdcToBatchTransition.objects.create(source=self.source)
-        for action in ("retry", "cancel"):
+        for action in ("retry", "restage", "cancel"):
             for value in ("", "not-a-uuid"):
                 response = self.client.post(self.staging_url, {
                     "action": action, "confirm": "yes", "transition": value,
@@ -1173,7 +1263,7 @@ class CdcToBatchSourceStatusTests(TestCase):
         transition = CdcToBatchTransition.objects.create(
             source=self.source, status=CdcToBatchTransition.Status.CUTOVER_PENDING
         )
-        for action in ("start", "retry", "cancel"):
+        for action in ("start", "retry", "restage", "cancel"):
             self.client.post(self.staging_url, {
                 "action": action, "confirm": "yes", "transition": str(transition.generation),
             })
@@ -1184,7 +1274,7 @@ class CdcToBatchSourceStatusTests(TestCase):
     @patch("control_plane.views.cdc_transition.stage_cdc_to_batch_transition_task.apply_async")
     def test_confirmation_permissions_and_post_are_required(self, enqueue):
         self.assertEqual(self.client.get(self.staging_url).status_code, 405)
-        for action in ("start", "retry", "cancel"):
+        for action in ("start", "retry", "restage", "cancel"):
             generation = uuid4()
             response = self.client.post(self.staging_url, {
                 "action": action, "transition": str(generation),
@@ -1198,6 +1288,12 @@ class CdcToBatchSourceStatusTests(TestCase):
         self.client.force_login(self.viewer)
         self.assertEqual(
             self.client.post(self.staging_url, {"action": "start", "confirm": "yes"}).status_code,
+            403,
+        )
+        self.assertEqual(
+            self.client.post(self.staging_url, {
+                "action": "restage", "confirm": "yes", "transition": str(uuid4()),
+            }).status_code,
             403,
         )
         self.assertFalse(CdcToBatchTransition.objects.exists())

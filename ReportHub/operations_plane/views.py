@@ -4,6 +4,7 @@ from functools import wraps
 from uuid import uuid4
 
 from django.contrib.auth import authenticate, get_user_model, login, logout
+from django.conf import settings
 from django.core.exceptions import PermissionDenied
 from django.http import JsonResponse
 from django.shortcuts import redirect, render
@@ -19,6 +20,10 @@ from operations_plane.models import (
     OperationsUser,
     OperationsWidgetPreference,
 )
+from control_plane.models import SourceProfile
+from etl.source_health import source_health_results
+from help_center.access import operations_guides
+from help_center.guides import daily_guide
 
 
 logger = logging.getLogger(__name__)
@@ -136,12 +141,40 @@ def dashboard_view(request):
         except LogStoreUnavailable:
             logger.warning('Operations dashboard could not reach the ClickHouse log store.')
     widget_options = [('stats', 'Quick activity stats', widget_prefs.show_stats)]
+    widget_options.append(('tip', 'Tip of the day', widget_prefs.show_tip))
     if can_view_store:
         widget_options.append(('log_store', 'Store connectivity', widget_prefs.show_log_store))
     if operations_user.has_permission('saved_searches'):
         widget_options.append(('searches', 'Historical searches', widget_prefs.show_searches))
     if operations_user.has_permission('view_ai'):
         widget_options.append(('analyses', 'Recent AI analyses', widget_prefs.show_analyses))
+    health_summary = None
+    if operations_user.has_permission('view_source_health'):
+        health_summary = {
+            'cdc_running': 0, 'cdc_unhealthy': 0, 'cdc_unknown': 0,
+            'batch_reachable': 0, 'batch_failed': 0, 'batch_unknown': 0,
+            'oldest_check': None,
+        }
+        sources = SourceProfile.objects.filter(is_active=True).select_related(
+            'batch_health',
+        ).prefetch_related('tables')
+        for result in source_health_results(sources):
+            checked = (result['cdc'] or result['batch'] or {}).get('checked_at')
+            if checked and (
+                health_summary['oldest_check'] is None
+                or checked < health_summary['oldest_check']
+            ):
+                health_summary['oldest_check'] = checked
+            if result['cdc'] is not None:
+                health_summary['cdc_' + result['cdc']['state']] += 1
+            if result['batch'] is not None:
+                batch = result['batch']
+                if batch['source'] is False or batch['warehouse'] is False:
+                    health_summary['batch_failed'] += 1
+                elif batch['source'] is True and batch['warehouse'] is True:
+                    health_summary['batch_reachable'] += 1
+                else:
+                    health_summary['batch_unknown'] += 1
     return render(
         request,
         'operations_plane/dashboard_page.html',
@@ -149,6 +182,7 @@ def dashboard_view(request):
             'operations_user': operations_user,
             'widget_prefs': widget_prefs,
             'widget_options': widget_options,
+            'daily_tip': daily_guide(operations_guides(operations_user)),
             'stats': {
                 'active_jobs': active_searches + active_analyses,
                 'completed_searches': searches.filter(
@@ -166,6 +200,8 @@ def dashboard_view(request):
             'recent_analyses': analyses[:5],
             'latest_ingestion': latest_ingestion,
             'log_store_available': log_store_available,
+            'health_summary': health_summary,
+            'source_health_interval_minutes': settings.SOURCE_HEALTH_CHECK_INTERVAL_MINUTES,
             'breadcrumbs': get_operations_breadcrumbs(request),
         },
     )
@@ -193,6 +229,7 @@ def update_widget_preferences(request):
         'log_store': 'show_log_store',
         'searches': 'show_searches',
         'analyses': 'show_analyses',
+        'tip': 'show_tip',
     }
     widget_name = payload.get('widget')
     visible = payload.get('visible')

@@ -48,6 +48,33 @@ for the current worktree.
 
 ---
 
+## Help and how-to guides
+
+The **Help** link in each plane opens searchable, curated guides for that plane.
+Guides are filtered by the signed-in user's existing feature permissions; guides
+for source administration also require System Admin access to at least one source.
+Access to a guide does not grant access to the underlying action or a particular
+source. Control Plane topics include sources, ingestion, CDC recovery, reports,
+deliveries, audit, access profiles and accounts. Operations topics include source
+health, live and saved logs, collection, log analysis, profiles and accounts.
+Each dashboard also shows a daily tip from its permitted guides. Users can
+disable or re-enable it under **Customize Widgets**; the preference is saved per
+account. The tip rotates by the application's local date and can change when
+permissions change. It does not use AI or inspect live system state.
+
+The single Help search field defaults to ordinary search (up to 200 characters).
+Eligible users can instead select **Use AI** to submit the same text to local
+Ollama and select relevant guides from only the
+guides available to that user. It displays the vetted guide text, not generated
+recovery instructions, and does not inspect live state or perform actions.
+Suggestions can be wrong. Control Plane users can use it when they have at
+least one guide; Operations users also need `view_ai` and `run_ai`. Only
+`ollama`, `localhost`, `127.0.0.1`, and `::1` Ollama hosts are accepted for
+this feature. Questions and the IDs, titles and summaries of permitted guides are
+sent to that local service; do not enter credentials, logs, or sensitive data. If
+AI is unavailable, ordinary guide search still works. Guides are maintained in
+[`help_center/guides.py`](./help_center/guides.py).
+
 ## Control Plane Accounts and Shared Access Profiles
 
 Control Plane administrators manage accounts at `/control-plane/accounts/`.
@@ -1182,11 +1209,19 @@ changes; the checks do not enable CDC.
 
 Scheduled ingestion consumes at most `DEFAULT_ETL_BATCH_SIZE` CDC events per Celery task (default `10000`) and then returns so other queued work can run. CDC batches are serialized per source with a Redis lock; concurrent requests are requeued. In CDC mode relational tables with discovered primary keys use Debezium change events; tables without a primary key use bounded full-refresh batches. Batch-mode sources use bounded full refreshes for all tables. Backfills use the same row limit and the dedicated `queue_backfill` queue, and are skipped for CDC sources with primary-key tables because a safe rebuild requires a coordinated CDC snapshot. Celery prefetch is set to 1.
 
-An opt-in isolated probe verifies five batch-mode rows load into ClickHouse in
-three bounded inserts while Kafka is unreachable. It uses a SQLite source and
-calls the task and its continuations locally with dispatch mocked; it does not
-verify a real worker, large tables or each supported source driver. Run it from
-`ReportHub/` with cached images and the existing app container available:
+SQL batch reads and experimental CDC-to-batch staging retain nullable integer
+values without converting them through floating point; MongoDB batch pages
+also retain integer values when another document has a missing or null field.
+This does not make decimal mappings exact: decimal columns are still mapped to
+ClickHouse `Float64`.
+
+An opt-in isolated probe verifies SQL and MongoDB batch-mode rows, including
+nullable large integers, load into ClickHouse in bounded pages while Kafka is
+unreachable. It also loads and checks 10,003 PostgreSQL rows through a real
+Celery worker in five bounded tasks. The SQLite and MongoDB cases invoke tasks
+locally with continuation dispatch mocked; the probe does not verify every
+source driver or production-scale tables. Run it from `ReportHub/` with cached
+images and the existing app container available:
 
 ```bash
 REPORTHUB_BATCH_KAFKA_ISOLATION_TEST=1 python3 -m unittest -v \
@@ -1196,6 +1231,8 @@ REPORTHUB_BATCH_KAFKA_ISOLATION_TEST=1 python3 -m unittest -v \
 Scheduled CDC ingestion, its continuations, and CDC rebuilds use `queue_cdc` on the dedicated `celery_cdc_worker`. Scheduled batch refreshes, keyless CDC refreshes, backfills, and the CDC-to-batch staging task use `queue_backfill` on `celery_batch_worker`. Interactive and legacy `queue_hot` tasks remain on `celery_ux_worker`; `celery_warm_worker` consumes `queue_warm`. Set `CDC_WORKER_CONCURRENCY` and `BATCH_WORKER_CONCURRENCY` in the Compose environment to tune worker slots (default 2 each). Per-source CDC locking still applies; extra slots primarily help different sources.
 
 Administrators can prepare CDC-to-batch staging from the source edit page. This does not switch modes or start cutover, and CDC continues while staging runs. It stages or restages one whole table per task, then revalidates the table list and staged UUIDs and schemas without restaging in the verification task. Checkpoint statuses record staging progress; they are not proof that verification has finished or that a future cutover is safe. A failed or interrupted task needs an explicit retry; there is no automatic crash recovery yet. If dispatch could not be confirmed, check whether a worker is still running before retrying. Administrators can cancel preparation; cancellation is rejected while a staging checkpoint is locked. Cancelling leaves staged tables for manual cleanup and keeps the source in CDC mode. Pending cutover has a separate, restricted abandonment action described below. Active preparation also prevents starting CDC table rebuilds until preparation is cancelled or resolved. Interrupted attempts can leave separate ClickHouse tables for manual cleanup. Long tables hold a checkpoint transaction while staging, and connector streaming and large-table performance still need validation.
+
+During preparation, **Restage all tables** requests fresh source reads without cancelling the transition. It requires confirmation and is rejected if a checkpoint is locked or a cutover/copy is recorded. Previous staging tables are retained; check that earlier tasks have stopped before retrying after an uncertain dispatch. Restaging does not stop CDC or prove source freshness, and the mode switch remains unavailable.
 
 Staging actions use a separate confirmation page. The source page renders status without JavaScript; if automatic polling is unavailable, reload the page to see current progress.
 
@@ -1212,6 +1249,8 @@ CDC-mode batch refresh tasks, including keyless-table fallback, hold the same co
 Private source-scoped external-operation records and a row-lock barrier are available as groundwork for a future fence. An experimental, disabled-by-default `CDC_EXTERNAL_OPERATION_TRACKING` setting registers CDC ingestion, CDC-mode refresh, rebuild and report-query tasks before their work and keeps records on failure; tracked ClickHouse inserts disable asynchronous insertion. Report queries are registered for batch and inactive sources too, so tracking also affects those sources when enabled. Unresolved records block the barrier and protect their source from deletion; only a caller that has proved all external work ended may remove one. **Do not enable this setting in production yet:** recovery is not implemented, errors can leave permanent records, and coverage and external request completion still need validation. The barrier is not wired to a cutover executor, and neither the setting nor the records account for old workers or already-running work. A future executor must commit cutover-pending while holding the source lock, coordinate report reads, and address worker upgrades and uncertain requests before switching modes.
 
 An unexposed pending-cutover primitive now coordinates the report lock, checkpoint locks and source lock, rejects unresolved operation records, and rechecks staged tables before committing active UUID observations and pending status together. It requires the experimental tracking setting, but that setting does **not** prove that every writer is upgraded or that an earlier request has terminated. The primitive must not be used until an executor establishes those guarantees; report connection loss and direct ClickHouse readers are still outside the report guard.
+
+Private pending-cutover, exchange and generation-publication checks compare staged or candidate rows with the active warehouse table, including duplicate counts and CDC tombstones. Generation publication also rechecks the active table UUID. These checks can reject changes made after staging, but cannot prove the warehouse is current with the source or prevent writes after a comparison. They scan table data and have not been performance-tested at scale. The executor and mode switch remain disabled.
 
 Scheduled ingestion, backfill dispatch, retries and continuations carry their originating source mode; a task from another mode is rejected. Legacy unmarked tasks still run for sources without a completed transition, but are rejected for batch sources with a successful CDC-to-batch transition because their origin is ambiguous. A future transition executor must commit the mode change and successful transition status together under the source lock, retain the successful transition record, and ensure all producers and workers use this version before switching. Any external callers submitting ingestion or backfill tasks for a transitioned source must supply the current `origin_mode`. These checks do not protect against lost database connections, external side effects or future mode-switch cycles.
 
@@ -1252,6 +1291,24 @@ For a CDC-managed relational table with a discovered primary key, an account tha
 If a rebuild remains **Cutover pending**, inspect its `last_error`, resolve the underlying problem, and use **Resume cutover** on the **CDC Table Rebuilds** page. Starting a new rebuild is blocked while an active generation exists. If ClickHouse already exchanged the table, normal CDC ingestion for the source fails safely until the rebuild is resumed; it does not automatically retry a failed rebuild. A source lock left by an interrupted worker may take up to 15 minutes to expire. After a worker crash, an immediate retry may fail to acquire Kafka partitions until the previous consumer's group session expires; retry once the group has rebalanced.
 
 After a successful exchange, the prior ClickHouse table remains under the rebuild record's `staging_table` name; it is not automatically removed. Superseded per-table connectors and connectors created by failed rebuilds are also retained, potentially still running and producing Kafka events. This can consume connector capacity and Kafka storage; PostgreSQL replication slots may retain WAL even if a connector stops. Monitor connector health, Kafka retention and disk usage.
+
+Opt-in disposable recovery tests stop a connector, remove its required MySQL
+binlog or SQL Server CDC history, and rebuild tables through a real Celery
+worker. They check recovered rows and subsequent inserts, updates and deletes;
+the SQL Server test also covers an initially empty table. Run them from
+`ReportHub/` with the cached images used by the cleanup probes:
+
+```bash
+REPORTHUB_CDC_MYSQL_RECOVERY_TEST=1 python3 -m unittest -v \
+  tests.integration.test_cdc_mysql_recovery
+REPORTHUB_CDC_MSSQL_RECOVERY_TEST=1 python3 -m unittest -v \
+  tests.integration.test_cdc_mssql_recovery
+```
+
+The tests use temporary services and mock-free worker dispatch, but do not
+establish production-scale recovery. A failed connector can block
+ingestion for the whole source while its tables are rebuilt; a successful
+single-table rebuild alone does not mean that source is current.
 
 The control plane's **CDC Resource Cleanup** page provides a profile-permissioned, two-stage workflow for resources belonging to recorded rebuild generations. The `view_cdc_cleanup` permission is required to view the searchable, paginated source list and recorded attempts; `manage_cdc_cleanup` plus System Admin access to the source is required to operate cleanup. The source list can be filtered by active/inactive status and shows sources with completed or failed generations or cleanup activity, including blocked sources. Eligibility is checked when a source is opened. Open a source to select a generation for read-only inventory; the resulting attempt page contains the resource details and explicit cleanup confirmation. The source page shows up to 50 eligible generations and the 20 most recent attempts; unresolved uncertain attempts remain visible separately and link to their detailed warnings and controls. It runs on the dedicated `queue_maintenance` worker, rechecks generation ownership and eligibility before each deletion, records per-resource outcomes, and stops on errors. An interrupted or failed deletion blocks further cleanup for that source if its outcome may be uncertain. A user with the required permissions may explicitly accept the risk for each failed uncertain attempt by typing the source name, providing a reason and acknowledging potential data loss. The action and administrator are audited; it does not stop or prove termination of the old request, which could later delete a recreated resource. Investigate and isolate the old worker and request path before deciding. Existing inventories are invalidated; a fresh inventory and separate cleanup confirmation are required, but a fresh inventory is not proof of safety. Interrupted read-only inventories can be scanned again. The workflow never retries or deletes resources automatically. Legacy resources without a durable rebuild-generation record are not inferred as candidates. Cleanup uses the configured runtime identities and will fail visibly if they lack the required privileges; it does not elevate permissions.
 
@@ -1315,6 +1372,29 @@ CDC is not zero-overhead: it uses source log/stream capacity, Kafka storage, con
 | Oracle | Archive logging, supplemental logging, LogMiner access, and the Debezium-required catalog/LogMiner privileges. |
 
 Administrators can view recent CDC execution failures on the dashboard and open **CDC Execution Failures** for a searchable, paginated history. Search covers source name, database type, task ID, and recorded error. The dashboard widget can be hidden under **Customize Widgets**. Entries record the source, time, task ID, and exception type; use the task ID to locate details in the ETL worker logs. Entries represent failures recorded after this feature is deployed, not the current health of a connector or older executions.
+
+Source health is shown on the Control Plane dashboard and source list for
+authorized sources. CDC details require `view_cdc`. A scheduled
+check reads Kafka Connect status for the connectors currently used by each CDC
+source; stopped, failed or missing connectors are unhealthy. For batch sources,
+separate read-only checks attempt a source connection and a ClickHouse query.
+`SOURCE_HEALTH_CHECK_INTERVAL_MINUTES` in `.env` sets the interval (default 5,
+minimum 1). Results older than three intervals, missing results and unavailable
+checks are unknown. Checks use `queue_periodic` and may be delayed by other work; they
+require an up-to-date periodic worker and Celery Beat. Remote databases must be
+reachable from that worker, and Kafka Connect must reach CDC sources. The CDC
+overlay passes `KAFKA_CONNECT_URL` to the periodic worker.
+After changing the interval, safely restart the web application, Celery Beat
+and periodic worker so all use the same setting. Beat updates the two
+database-backed health schedules at startup.
+
+The Operations dashboard shows aggregate counts only to profiles with
+`view_source_health`; grant that permission through Operations profiles. It
+does not expose source names. Running connectors and successful connections do
+not prove current warehouse data, source-read permissions for every table, or
+successful batch loads. The displayed source sync status is shared with schema
+and connection checks, not a dedicated batch execution history. Connector
+checks do not measure Kafka lag or source-log retention.
 
 The **CDC Table Rebuilds** page in the Control Plane requires `view_cdc` and lists only sources granted through active profile memberships. Both connection and table lists are searchable and paginated. The connection list shows whether each connection is active and can be filtered by that status; this is not a connectivity check. Each table shows its most recently requested rebuild's recorded status and links to a searchable, paginated history, where each row is one rebuild attempt with its details and required attention. Search and the status dropdown filter that table's history; **Clear** resets both. Recorded status does not establish that a worker is currently running. Only a viewer of the source can monitor its rebuild; starting or resuming a rebuild requires `run_cdc_rebuild` and System Admin source access. Other statuses cannot be resumed from this page. Rebuild checkpoints remain read-only in Django admin.
 

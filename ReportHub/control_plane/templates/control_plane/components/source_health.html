@@ -1,0 +1,16 @@
+{% if cdc and 'view_cdc' in control_permissions %}
+<div class="mt-2 text-xs">
+    <span class="font-semibold {% if cdc.state == 'unhealthy' %}text-rose-400{% elif cdc.state == 'running' %}text-emerald-400{% else %}text-amber-400{% endif %}">
+        CDC connectors: {% if cdc.state == 'running' %}Running{% elif cdc.state == 'unhealthy' %}Unhealthy{% else %}Unknown or stale{% endif %}
+    </span>
+    {% if cdc.checked_at %}<span class="text-slate-400">Checked {{ cdc.checked_at|date:"M j, Y H:i:s T" }}</span>{% endif %}
+    {% for connector in cdc.connectors %}<div class="text-slate-400">{{ connector.name }}: {{ connector.state }}</div>{% endfor %}
+</div>
+{% endif %}
+{% if batch %}
+<div class="mt-2 text-xs text-slate-400">
+    <div>Batch source connection: {% if batch.source == True %}<span class="text-emerald-400">Reachable</span>{% elif batch.source == False %}<span class="text-rose-400">Check failed</span>{% else %}<span class="text-amber-400">Unknown or stale</span>{% endif %}</div>
+    <div>ClickHouse connection: {% if batch.warehouse == True %}<span class="text-emerald-400">Reachable</span>{% elif batch.warehouse == False %}<span class="text-rose-400">Check failed</span>{% else %}<span class="text-amber-400">Unknown or stale</span>{% endif %}</div>
+    {% if batch.checked_at %}<div>Checked {{ batch.checked_at|date:"M j, Y H:i:s T" }}</div>{% endif %}
+</div>
+{% endif %}

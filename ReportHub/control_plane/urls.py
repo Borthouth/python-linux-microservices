@@ -16,6 +16,7 @@ from .views import (
     cdc_rebuilds,
     cdc_mongodb,
     transfer_destinations,
+    help,
 )
 
 app_name = 'control_plane'
@@ -30,6 +31,7 @@ urlpatterns = [
         name='login',
     ),
     path('logout/', auth_views.LogoutView.as_view(), name='logout'),
+    path('help/', help.help_view, name='help'),
     
     # dashboard URL
     path('', dashboard.dashboard_view, name='dashboard'),

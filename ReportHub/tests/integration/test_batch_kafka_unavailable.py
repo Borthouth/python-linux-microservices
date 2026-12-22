@@ -13,6 +13,7 @@ IMAGES = (
     "postgres:15-alpine",
     "redis:7-alpine",
     "clickhouse/clickhouse-server:latest",
+    "mongo:latest",
 )
 
 
@@ -61,6 +62,7 @@ class BatchKafkaUnavailableIntegrationTests(unittest.TestCase):
             "BATCH_PROBE_POSTGRES_USER": f"probe_{token[:12]}",
             "BATCH_PROBE_POSTGRES_PASSWORD": secrets.token_urlsafe(32),
             "BATCH_PROBE_CLICKHOUSE_PASSWORD": secrets.token_urlsafe(32),
+            "BATCH_PROBE_MONGO_PASSWORD": secrets.token_urlsafe(32),
             "BATCH_PROBE_FIELD_ENCRYPTION_KEY": base64.urlsafe_b64encode(
                 os.urandom(32)
             ).decode(),
@@ -87,6 +89,8 @@ class BatchKafkaUnavailableIntegrationTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertIn("KAFKA_UNAVAILABLE_CONFIRMED", result.stdout)
             self.assertIn("BOUNDED_BATCH_KAFKA_UNAVAILABLE_PASSED", result.stdout)
+            self.assertIn("MONGO_BATCH_PRECISION_PASSED", result.stdout)
+            self.assertIn("REAL_WORKER_BATCH_PASSED", result.stdout)
             print(result.stdout, end="")
         finally:
             cleanup = subprocess.run(

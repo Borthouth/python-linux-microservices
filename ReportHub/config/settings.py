@@ -14,6 +14,7 @@ import os
 from pathlib import Path
 import environ
 from datetime import timedelta
+from django.core.exceptions import ImproperlyConfigured
 
 from config.service_credentials import service_credentials
 
@@ -47,6 +48,7 @@ INSTALLED_APPS = [
     'django.contrib.staticfiles',
     'storages',  # Required for django-storages (MinIO S3 backend)
     'simple_history',
+    'help_center',
     'control_plane',
     'operations_plane',
     'etl',
@@ -119,6 +121,24 @@ CELERY_TIMEZONE = 'UTC'
 
 # Tells Celery Beat to read schedules dynamically from the database
 CELERY_BEAT_SCHEDULER = 'django_celery_beat.schedulers:DatabaseScheduler'
+
+SOURCE_HEALTH_CHECK_INTERVAL_MINUTES = env.int(
+    'SOURCE_HEALTH_CHECK_INTERVAL_MINUTES', default=5,
+)
+if SOURCE_HEALTH_CHECK_INTERVAL_MINUTES < 1:
+    raise ImproperlyConfigured('SOURCE_HEALTH_CHECK_INTERVAL_MINUTES must be at least 1.')
+CELERY_BEAT_SCHEDULE = {
+    'Check CDC connector health': {
+        'task': 'etl.tasks.check_cdc_connector_health',
+        'schedule': timedelta(minutes=SOURCE_HEALTH_CHECK_INTERVAL_MINUTES),
+        'options': {'queue': 'queue_periodic'},
+    },
+    'Schedule batch source health checks': {
+        'task': 'etl.tasks.schedule_batch_health_checks',
+        'schedule': timedelta(minutes=SOURCE_HEALTH_CHECK_INTERVAL_MINUTES),
+        'options': {'queue': 'queue_periodic'},
+    },
+}
 
 # Celery queue configuration
 CELERY_TASK_QUEUES = {

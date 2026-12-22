@@ -81,6 +81,10 @@ services:
       KAFKA_CONNECT_BOOTSTRAP_SERVERS: ${KAFKA_CONNECT_BOOTSTRAP_SERVERS:-kafka:9092}
       KAFKA_CONNECT_URL: ${KAFKA_CONNECT_URL:-http://debezium-connect:8083}
 
+  celery_periodic_worker:
+    environment:
+      KAFKA_CONNECT_URL: ${KAFKA_CONNECT_URL:-http://debezium-connect:8083}
+
   # Older queued ingestion and rebuild tasks may still be on queue_hot.
   celery_ux_worker:
     environment:

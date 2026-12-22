@@ -207,7 +207,7 @@ approval: it erases fixture volumes.
 
 ## Browser login URLs
 
-For the local shared browser:
+For the local shared browser, use `ubuntu-vm` rather than `localhost`:
 
 - Control Plane: `http://ubuntu-vm:8000/control-plane/login/`
 - Operations Plane: `http://ubuntu-vm:8000/operations/login/`

@@ -18,7 +18,7 @@ from control_plane.metadata_guard import (
     guard_source_cleanup_deletion,
     source_metadata_write_guard,
 )
-from control_plane.models import CdcToBatchTableCheckpoint, CdcToBatchTransition, SourceProfile
+from control_plane.models import CdcToBatchTableCheckpoint, CdcToBatchTransition, DbChoice, SourceProfile
 from control_plane.models import IngestionMode
 from control_plane.views import sources
 from control_plane.access import profile_permission_required, source_role_required
@@ -93,11 +93,11 @@ def source_cdc_to_batch_status_view(request, pk):
 def source_cdc_to_batch_staging_view(request, pk):
     profile = get_object_or_404(SourceProfile, pk=pk)
     action = request.POST.get("action")
-    if action not in ("start", "retry", "cancel", "abandon_pending"):
+    if action not in ("start", "retry", "restage", "cancel", "abandon_pending"):
         messages.error(request, "Invalid staging action.")
         return redirect("control_plane:source_edit", pk=pk)
     transition_generation = None
-    if action in ("retry", "cancel", "abandon_pending"):
+    if action in ("retry", "restage", "cancel", "abandon_pending"):
         try:
             transition_generation = UUID(request.POST.get("transition", ""))
         except (ValueError, AttributeError):
@@ -112,6 +112,8 @@ def source_cdc_to_batch_staging_view(request, pk):
         return _cancel_staging(request, profile, transition_generation)
     if action == "abandon_pending":
         return _abandon_pending(request, profile, transition_generation)
+    if action == "restage":
+        return _restage(request, profile, transition_generation)
 
     try:
         with transaction.atomic():
@@ -139,6 +141,73 @@ def source_cdc_to_batch_staging_view(request, pk):
         messages.error(request, str(exc))
         return redirect("control_plane:source_edit", pk=pk)
 
+    return _queue_staging(
+        request, profile, transition, "Batch staging queued. The source remains in CDC mode."
+    )
+
+
+def _restage(request, profile, transition_generation):
+    try:
+        with transaction.atomic():
+            transition = profile.cdc_to_batch_transitions.filter(
+                status=CdcToBatchTransition.Status.PREPARING,
+                generation=transition_generation,
+            ).first()
+            if transition is None:
+                raise ValueError("The staging transition changed. Reload and try again.")
+            checkpoints = list(
+                CdcToBatchTableCheckpoint.objects.select_for_update(nowait=True)
+                .filter(transition=transition).order_by("pk")
+            )
+            source = SourceProfile.objects.select_for_update().get(pk=profile.pk)
+            transition = CdcToBatchTransition.objects.select_for_update().get(pk=transition.pk)
+            if (
+                transition.source_id != source.pk
+                or transition.status != CdcToBatchTransition.Status.PREPARING
+                or not source.is_active
+                or source.ingestion_mode != IngestionMode.CDC
+                or source.db_type == DbChoice.MONGODB
+                or not checkpoints
+                or {item.source_table_id for item in checkpoints}
+                != set(source.tables.values_list("pk", flat=True))
+                or any(
+                    item.status not in (
+                        CdcToBatchTableCheckpoint.Status.PENDING,
+                        CdcToBatchTableCheckpoint.Status.STAGED,
+                    )
+                    or item.cutover_command_inflight
+                    or item.generation_table
+                    or item.generation_uuid
+                    for item in checkpoints
+                )
+            ):
+                raise ValueError("The transition cannot be restaged. Reload and check its status.")
+            for checkpoint in checkpoints:
+                checkpoint.status = CdcToBatchTableCheckpoint.Status.PENDING
+                checkpoint.active_table_checked = False
+                checkpoint.active_uuid_before = ""
+                checkpoint.save(update_fields=[
+                    "status", "active_table_checked", "active_uuid_before", "updated_at",
+                ])
+            transition.staging_verified_at = None
+            transition.last_error = ""
+            transition.save(update_fields=["staging_verified_at", "last_error", "updated_at"])
+    except ValueError as exc:
+        messages.error(request, str(exc))
+        return redirect("control_plane:source_edit", pk=profile.pk)
+    except DatabaseError:
+        logger.exception("Could not restage transition for source %s", profile.pk)
+        messages.error(
+            request, "Staging could not be restarted. A table may still be staging; check logs and retry."
+        )
+        return redirect("control_plane:source_edit", pk=profile.pk)
+
+    return _queue_staging(
+        request, profile, transition, "Fresh batch staging queued. Existing staging tables were retained."
+    )
+
+
+def _queue_staging(request, profile, transition, success_message):
     try:
         stage_cdc_to_batch_transition_task.apply_async(
             args=[transition.pk], queue="queue_backfill"
@@ -155,8 +224,8 @@ def source_cdc_to_batch_staging_view(request, pk):
             request, "Staging dispatch could not be confirmed. Check worker logs before retrying."
         )
     else:
-        messages.info(request, "Batch staging queued. The source remains in CDC mode.")
-    return redirect("control_plane:source_edit", pk=pk)
+        messages.info(request, success_message)
+    return redirect("control_plane:source_edit", pk=profile.pk)
 
 
 def _cancel_staging(request, profile, transition_generation):

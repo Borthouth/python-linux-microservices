@@ -2,6 +2,7 @@ from django.urls import reverse
 
 
 BREADCRUMB_REGISTRY = {
+    'help': [{'name': 'Help', 'url': ''}],
     'log_sources': [
         {'name': 'Dashboard', 'url': 'operations_plane:dashboard'},
         {'name': 'Log Sources', 'url': ''},

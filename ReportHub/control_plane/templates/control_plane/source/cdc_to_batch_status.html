@@ -47,6 +47,11 @@
             <form method="post" action="{% url 'control_plane:source_cdc_to_batch_staging' profile.pk %}">
                 {% csrf_token %}
                 <input type="hidden" name="transition" value="{{ transition.generation }}">
+                <button name="action" value="restage" class="px-3 py-2 bg-sky-500/10 text-sky-400 border border-sky-500/20 rounded-lg">Restage all tables</button>
+            </form>
+            <form method="post" action="{% url 'control_plane:source_cdc_to_batch_staging' profile.pk %}">
+                {% csrf_token %}
+                <input type="hidden" name="transition" value="{{ transition.generation }}">
                 <button name="action" value="cancel" class="px-3 py-2 bg-amber-500/10 text-amber-400 border border-amber-500/20 rounded-lg">Cancel staging</button>
             </form>
         </div>

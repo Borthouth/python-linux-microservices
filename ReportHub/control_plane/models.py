@@ -260,6 +260,21 @@ class CdcExecutionFailure(models.Model):
     error_message = models.TextField()
 
 
+class CdcConnectorHealthSnapshot(models.Model):
+    checked_at = models.DateTimeField()
+    available = models.BooleanField(default=False)
+    sources = models.JSONField(default=dict)
+
+
+class BatchSourceHealth(models.Model):
+    source = models.OneToOneField(
+        SourceProfile, on_delete=models.CASCADE, related_name="batch_health"
+    )
+    checked_at = models.DateTimeField()
+    source_reachable = models.BooleanField(null=True)
+    warehouse_reachable = models.BooleanField(null=True)
+
+
 class ControlPlaneUser(TimeStampedAuditedModel):
     auth_user = models.OneToOneField(
         settings.AUTH_USER_MODEL,
@@ -791,6 +806,7 @@ class UserWidgetPreference(models.Model):
     show_cdc_failures = models.BooleanField(default=True)
     show_email_audit = models.BooleanField(default=True)
     show_file_deliveries = models.BooleanField(default=True)
+    show_tip = models.BooleanField(default=True)
 
     def __str__(self):
         return f"Widget Preferences for {self.user.username}"

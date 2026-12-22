@@ -64,6 +64,30 @@ return 0
 """
 
 
+@shared_task(queue="queue_periodic")
+def check_cdc_connector_health():
+    from etl.cdc_health import run_connector_health_check
+
+    run_connector_health_check()
+
+
+@shared_task(queue="queue_periodic")
+def schedule_batch_health_checks():
+    for source_id in SourceProfile.objects.filter(
+        is_active=True, ingestion_mode=IngestionMode.BATCH,
+    ).values_list("pk", flat=True).iterator():
+        check_batch_source_health.apply_async(
+            args=[source_id], expires=settings.SOURCE_HEALTH_CHECK_INTERVAL_MINUTES * 60,
+        )
+
+
+@shared_task(queue="queue_periodic", soft_time_limit=12, time_limit=15)
+def check_batch_source_health(source_id):
+    from etl.batch_health import check_batch_source
+
+    check_batch_source(source_id)
+
+
 def _cdc_ingestion_lock_backend():
     backend = cache._connections[cache._alias] if isinstance(cache, ConnectionProxy) else cache
     if (
@@ -249,10 +273,10 @@ def read_mongo_chunks(
                 row.append(value)
             rows.append(row)
             if len(rows) >= batch_size:
-                yield pd.DataFrame(rows, columns=field_names)
+                yield pd.DataFrame(rows, columns=field_names, dtype=object)
                 rows = []
         if rows:
-            yield pd.DataFrame(rows, columns=field_names)
+            yield pd.DataFrame(rows, columns=field_names, dtype=object)
     finally:
         client.close()
 
@@ -1252,6 +1276,7 @@ def _ingest_source_to_clickhouse_batch(
                     statement,
                     con=connection,
                     params=params,
+                    dtype_backend="numpy_nullable",
                 )
 
         if cancel_if_source_deactivated():

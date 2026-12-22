@@ -334,6 +334,26 @@ class MongoIngestionTests(SimpleTestCase):
         )
         client.close.assert_called_once()
 
+    def test_nullable_integer_values_keep_precision(self):
+        cursor = MagicMock()
+        cursor.sort.return_value = cursor
+        cursor.skip.return_value = cursor
+        cursor.limit.return_value = cursor
+        cursor.batch_size.return_value = iter([
+            {"_id": 1, "count": 2**53 + 1},
+            {"_id": 2, "count": None},
+        ])
+        client = MagicMock()
+        client.__getitem__.return_value.__getitem__.return_value.find.return_value = cursor
+
+        with patch("etl.tasks.create_mongo_client", return_value=client):
+            chunks = list(read_mongo_chunks(
+                SimpleNamespace(database_name="test_db"), "items", ["_id", "count"], 2,
+            ))
+
+        self.assertEqual(chunks[0]["count"].tolist(), [2**53 + 1, None])
+        client.close.assert_called_once()
+
 
 class IngestionWatermarkTests(SimpleTestCase):
     def test_datetime_watermark_round_trips_and_compares_in_utc(self):
@@ -2600,6 +2620,7 @@ class CdcToBatchFinalizationTests(TestCase):
             }),
             ("etl.cdc_to_batch._validate_staging_table", {}),
             ("etl.cdc_to_batch._validate_staging_row_count", {}),
+            ("etl.cdc_to_batch._validate_staging_matches_active", {}),
         ):
             mocker = patch(target, **kwargs)
             mocker.start()
@@ -3934,6 +3955,8 @@ class CdcToBatchGenerationPublicationTests(TransactionTestCase):
             checkpoint.generation_uuid = f"copy-{checkpoint.pk}"
             checkpoint.save(update_fields=["status", "generation_table", "generation_uuid"])
             self.uuids[checkpoint.generation_table] = checkpoint.generation_uuid
+            table = checkpoint.source_table
+            self.uuids[f"source_{self.source.pk}__public_{table.table_name}"] = checkpoint.active_uuid_before
 
     def test_atomically_publishes_all_generations_and_retains_connector_metadata(self):
         _finalize_cdc_to_batch_generation(self.transition.pk)
@@ -4359,6 +4382,24 @@ class CdcToBatchStagingTests(TestCase):
         self.uuid_patch = patch("etl.cdc_to_batch._clickhouse_table_uuid", return_value="stage-uuid")
         self.table_uuid = self.uuid_patch.start()
         self.addCleanup(self.uuid_patch.stop)
+
+    def test_staging_preserves_nullable_large_integer_values(self):
+        SourceField.objects.create(
+            table=self.table, field_name="amount", data_type="BIGINT",
+        )
+        with self.engine.begin() as connection:
+            connection.execute(sa.text("ALTER TABLE events ADD COLUMN amount INTEGER"))
+            connection.execute(
+                sa.text("UPDATE events SET amount = :amount WHERE id = 1"),
+                {"amount": 2**53 + 1},
+            )
+
+        stage_cdc_to_batch_table(self.checkpoint.pk, batch_size=3)
+
+        insert = self.client.insert.call_args
+        columns = insert.kwargs["column_names"]
+        rows = [dict(zip(columns, row)) for row in insert.args[1]]
+        self.assertEqual([row["amount"] for row in rows], [2**53 + 1, None, None])
 
     def test_streams_batches_without_touching_live_table(self):
         checkpoint = stage_cdc_to_batch_table(self.checkpoint.pk, batch_size=2)
@@ -6640,6 +6681,38 @@ class IngestionQueueRoutingTests(TestCase):
 
 @override_settings(CACHES=CDC_TEST_CACHES)
 class BoundedIngestionTests(TestCase):
+    @patch("etl.tasks.set_task_progress")
+    @patch("etl.tasks.create_source_engine")
+    @patch("etl.tasks.clickhouse_connect.get_client")
+    def test_batch_preserves_nullable_large_integer_values(
+        self, get_client, create_engine, set_progress
+    ):
+        source = SourceProfile.objects.create(
+            name="Nullable large integers", db_type=DbChoice.MYSQL,
+            host="localhost", port=3306, database_name="test_db", username="test_user",
+        )
+        table = SourceTable.objects.create(
+            source=source, schema_name="test_db", table_name="items",
+            primary_key_fields=["id"],
+        )
+        SourceField.objects.create(table=table, field_name="id", data_type="INTEGER")
+        SourceField.objects.create(table=table, field_name="value", data_type="BIGINT")
+        engine = sa.create_engine("sqlite:///:memory:")
+        with engine.begin() as connection:
+            connection.execute(sa.text("CREATE TABLE items (id INTEGER PRIMARY KEY, value INTEGER)"))
+            connection.execute(
+                sa.text("INSERT INTO items (id, value) VALUES (:id, :value)"),
+                [{"id": 1, "value": 2**53 + 1}, {"id": 2, "value": None}],
+            )
+        create_engine.return_value = engine
+        client = get_client.return_value
+        client.query.return_value.result_rows = [[0]]
+        with patch("etl.tasks.get_etl_logger"):
+            ingest_source_to_clickhouse_task.apply(
+                args=[source.pk], kwargs={"batch_size": 3}, throw=True,
+            ).get()
+        self.assertEqual(client.insert.call_args.args[1], [[1, 2**53 + 1], [2, None]])
+
     @patch("etl.tasks.set_task_progress")
     @patch("etl.tasks.create_source_engine")
     @patch("etl.tasks.clickhouse_connect.get_client")

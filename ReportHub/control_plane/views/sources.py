@@ -17,12 +17,15 @@ from control_plane.models import (
 from control_plane.forms import SourceProfileForm
 
 from etl.tasks import test_source_connection_task, introspect_source_schema_task
+from etl.source_health import source_health_results
 
 
 @login_required
 @profile_permission_required("view_sources")
 def source_list_view(request):
-    sources_qs = SourceProfile.objects.filter(pk__in=authorized_source_ids(request.user)).order_by('name')
+    sources_qs = SourceProfile.objects.filter(
+        pk__in=authorized_source_ids(request.user)
+    ).select_related("batch_health").prefetch_related("tables").order_by('name')
     search_query = request.GET.get('q', '').strip()
     status_filter = request.GET.get('status', '')
     if search_query:
@@ -43,6 +46,9 @@ def source_list_view(request):
     manageable = set(authorized_source_ids(request.user, role=Role.ADMIN))
     for source in page_obj:
         source.can_manage = source.pk in manageable
+    for result in source_health_results(page_obj):
+        result["source"].connector_health = result["cdc"]
+        result["source"].batch_connection_health = result["batch"]
 
     context = {
         'page_obj': page_obj,

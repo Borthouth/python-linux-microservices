@@ -34,14 +34,14 @@ function toggleWidget(widgetName, isVisible, csrfToken) {
 }
 
 async function toggleEmailAuditWidget(checkbox, csrfToken) {
-    return toggleAuditWidget('email_audit', 'email audit', checkbox, csrfToken);
+    return toggleDashboardWidget('email_audit', 'email audit', checkbox, csrfToken);
 }
 
 async function toggleFileDeliveriesWidget(checkbox, csrfToken) {
-    return toggleAuditWidget('file_deliveries', 'file delivery', checkbox, csrfToken);
+    return toggleDashboardWidget('file_deliveries', 'file delivery', checkbox, csrfToken);
 }
 
-async function toggleAuditWidget(widgetName, label, checkbox, csrfToken) {
+async function toggleDashboardWidget(widgetName, label, checkbox, csrfToken) {
     const visible = checkbox.checked;
     const wrapper = document.getElementById(`widget-${widgetName}-wrapper`);
     checkbox.disabled = true;

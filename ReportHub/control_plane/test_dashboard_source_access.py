@@ -7,6 +7,7 @@ from django.urls import reverse
 from django.utils import timezone
 
 from control_plane.models import (
+    CdcConnectorHealthSnapshot,
     ControlPlaneProfile,
     ControlPlaneProfileMembership,
     ControlPlanePermission,
@@ -15,6 +16,7 @@ from control_plane.models import (
     ControlPlaneUser,
     Role,
     SourceProfile,
+    SourceTable,
     SyncStatus,
 )
 from reports.models import ReportDefinition, ReportExecution, ReportUserRecipient
@@ -51,6 +53,35 @@ class DashboardRecentSourceAccessTests(TestCase):
 
     def dashboard(self):
         return self.client.get(reverse("control_plane:dashboard"))
+
+    def test_source_health_respects_source_and_cdc_permissions(self):
+        for code in ("view_sources", "view_cdc"):
+            ControlPlaneProfilePermission.objects.create(
+                profile=self.dashboard_profile,
+                permission=ControlPlanePermission.objects.get(pk=code),
+            )
+        ControlPlaneProfileSourceAccess.objects.create(
+            profile=self.dashboard_profile, source=self.sources[0], role=Role.VIEWER,
+        )
+        self.sources[0].ingestion_mode = "cdc"
+        self.sources[0].save(update_fields=["ingestion_mode"])
+        SourceTable.objects.create(
+            source=self.sources[0], schema_name="public", table_name="items",
+            primary_key_fields=["id"],
+        )
+        name = f"reporthub-source-{self.sources[0].pk}"
+        CdcConnectorHealthSnapshot.objects.create(
+            pk=1, checked_at=timezone.now(), available=True,
+            sources={str(self.sources[0].pk): {"expected": [name], "states": {name: "FAILED"}}},
+        )
+        page = self.dashboard()
+        self.assertContains(page, "CDC connectors: Unhealthy")
+        self.assertContains(page, name)
+        self.assertNotContains(page, "Source 1")
+        ControlPlaneProfilePermission.objects.filter(
+            profile=self.dashboard_profile, permission_id="view_cdc",
+        ).delete()
+        self.assertNotContains(self.dashboard(), name)
 
     def test_staff_flags_do_not_grant_dashboard_access(self):
         ControlPlaneProfilePermission.objects.filter(profile=self.dashboard_profile).delete()

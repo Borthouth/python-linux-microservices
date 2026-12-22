@@ -1,0 +1,11 @@
+{% extends "control_plane/base.html" %}
+{% block title %}Help - ReportHub Control Plane{% endblock %}
+{% block content %}
+<div class="mx-auto max-w-7xl px-6 py-8">
+    <div class="mb-6">
+        <h1 class="text-2xl font-extrabold text-white">Help and how-to guides</h1>
+        <p class="mt-1 text-xs text-slate-400">Guides are limited to your Control Plane permissions. They do not perform actions.</p>
+    </div>
+    {% include "help_center/content.html" with help_plane="Control Plane" %}
+</div>
+{% endblock %}

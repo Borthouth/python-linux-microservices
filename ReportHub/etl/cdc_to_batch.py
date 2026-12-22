@@ -226,6 +226,25 @@ def _validate_staging_row_count(ch_client, staging_table, expected_count):
         raise RuntimeError("The staged ClickHouse table row count changed.")
 
 
+def _validate_staging_matches_active(ch_client, staging_table, table, fields, active_name):
+    columns = ", ".join(quote_clickhouse_identifier(field.field_name) for field in fields)
+    staged = f"SELECT {columns} FROM {quote_clickhouse_identifier(staging_table)}"
+    active = f"SELECT {columns} FROM {quote_clickhouse_identifier(active_name)}"
+    if table.cdc_managed:
+        active += f" FINAL WHERE {quote_clickhouse_identifier('_cdc_deleted')} = 0"
+    elif table.clickhouse_uses_replacing_merge_tree:
+        active += " FINAL"
+    differences = ch_client.query(
+        f"SELECT 1 FROM ((({staged}) EXCEPT ALL ({active})) "
+        f"UNION ALL (({active}) EXCEPT ALL ({staged}))) LIMIT 1"
+    ).result_rows
+    if differences:
+        raise RuntimeError(
+            "The staged data differs from the active warehouse table. "
+            "Investigate CDC lag or changed source data; restage before attempting cutover."
+        )
+
+
 def checkpoint_cdc_to_batch_active_table(checkpoint_pk):
     """Record the live table identity during preparation, without cutting over."""
     with transaction.atomic():
@@ -391,6 +410,10 @@ def _mark_cdc_to_batch_cutover_pending(transition_pk):
                     raise RuntimeError("The CDC-managed active ClickHouse table is missing.")
                 if active_uuid and active_uuid == staged_uuid:
                     raise RuntimeError("Active and staging table UUIDs must be distinct.")
+                if active_uuid:
+                    _validate_staging_matches_active(
+                        ch_client, checkpoint.staging_table, table, fields, active_name
+                    )
                 if checkpoint.active_table_checked and checkpoint.active_uuid_before != active_uuid:
                     raise RuntimeError("The active ClickHouse table changed after observation.")
                 checkpoint.active_table_checked = True
@@ -492,6 +515,10 @@ def _cutover_cdc_to_batch_table(checkpoint_pk):
             _validate_staging_table(ch_client, batch_name, fields, table.primary_key_fields)
             _validate_staging_row_count(ch_client, batch_name, checkpoint.staging_row_count)
             if action != CdcToBatchCutoverAction.COMPLETE:
+                if checkpoint.active_uuid_before:
+                    _validate_staging_matches_active(
+                        ch_client, checkpoint.staging_table, table, fields, active_name
+                    )
                 checkpoint.cutover_command_inflight = True
                 checkpoint.save(update_fields=["cutover_command_inflight", "updated_at"])
         if action == CdcToBatchCutoverAction.EXCHANGE:
@@ -708,6 +735,17 @@ def _finalize_cdc_to_batch_generation(transition_pk):
                 _validate_staging_row_count(
                     ch_client, checkpoint.generation_table, checkpoint.staging_row_count
                 )
+                active_name = source_table_clickhouse_name(table)
+                if (
+                    not checkpoint.active_table_checked
+                    or (table.cdc_managed and not checkpoint.active_uuid_before)
+                    or _clickhouse_table_uuid(ch_client, active_name) != checkpoint.active_uuid_before
+                ):
+                    raise RuntimeError("The active ClickHouse table changed after observation.")
+                if checkpoint.active_uuid_before:
+                    _validate_staging_matches_active(
+                        ch_client, checkpoint.generation_table, table, fields, active_name
+                    )
             for table in tables:
                 checkpoint = checkpoints_by_table[table.pk]
                 table.clickhouse_physical_table = checkpoint.generation_table
@@ -1022,7 +1060,10 @@ def stage_cdc_to_batch_table(checkpoint_pk, batch_size=None, *, verification_onl
                 statement = sa.select(*(source_table.c[name] for name in field_names))
                 with source_engine.connect() as connection:
                     connection = connection.execution_options(stream_results=True)
-                    for chunk in pd.read_sql(statement, con=connection, chunksize=batch_size):
+                    for chunk in pd.read_sql(
+                        statement, con=connection, chunksize=batch_size,
+                        dtype_backend="numpy_nullable",
+                    ):
                         rows = _batch_sanitized_rows(chunk, fields, table.primary_key_fields)
                         if rows:
                             ch_client.insert(stage_name, rows, column_names=field_names)

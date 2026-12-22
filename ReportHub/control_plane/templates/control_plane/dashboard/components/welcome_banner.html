@@ -28,6 +28,13 @@
                  class="absolute right-0 mt-2 w-56 bg-slate-900 border border-slate-800 rounded-xl shadow-2xl p-3 z-50 space-y-2">
                 
                 <span class="text-[10px] font-semibold text-slate-400 uppercase tracking-wider block px-2">Toggle Widgets</span>
+
+                {% if daily_tip %}
+                <label class="flex items-center space-x-2 px-2 py-1.5 hover:bg-slate-800/60 rounded-lg cursor-pointer text-xs text-slate-300 transition">
+                    <input type="checkbox" {% if widget_prefs.show_tip %}checked{% endif %} @change="toggleDashboardWidget('tip', 'tip of the day', $event.target, '{{ csrf_token }}')" class="rounded border-slate-700 bg-slate-950 text-indigo-500 focus:ring-0">
+                    <span>Tip of the day</span>
+                </label>
+                {% endif %}
                 
                 <label class="flex items-center space-x-2 px-2 py-1.5 hover:bg-slate-800/60 rounded-lg cursor-pointer text-xs text-slate-300 transition">
                     <input type="checkbox" {% if widget_prefs.show_stats %}checked{% endif %} @change="toggleWidget('stats', $event.target.checked, '{{ csrf_token }}'); document.getElementById('widget-stats-wrapper').classList.toggle('hidden', !$event.target.checked)" class="rounded border-slate-700 bg-slate-950 text-indigo-500 focus:ring-0">

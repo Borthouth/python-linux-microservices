@@ -85,6 +85,7 @@ class OperationsWidgetPreference(models.Model):
     show_log_store = models.BooleanField(default=True)
     show_searches = models.BooleanField(default=True)
     show_analyses = models.BooleanField(default=True)
+    show_tip = models.BooleanField(default=True)
 
     def __str__(self):
         return f'Widget preferences for {self.operations_user.username}'

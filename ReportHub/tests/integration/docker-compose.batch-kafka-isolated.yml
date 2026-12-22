@@ -21,6 +21,20 @@ services:
       timeout: 3s
       retries: 30
 
+  mongo:
+    image: mongo:latest
+    environment:
+      MONGO_INITDB_ROOT_USERNAME: batch_probe
+      MONGO_INITDB_ROOT_PASSWORD: ${BATCH_PROBE_MONGO_PASSWORD:?Required isolated MongoDB password}
+    tmpfs:
+      - /data/db
+      - /data/configdb
+    healthcheck:
+      test: ["CMD", "mongosh", "--quiet", "--eval", "db.adminCommand('ping')"]
+      interval: 2s
+      timeout: 5s
+      retries: 60
+
   clickhouse:
     image: clickhouse/clickhouse-server:latest
     environment:
@@ -64,6 +78,7 @@ services:
       KAFKA_BOOTSTRAP_SERVERS: 127.0.0.1:19092
       KAFKA_CONNECT_BOOTSTRAP_SERVERS: 127.0.0.1:19092
       KAFKA_CONNECT_URL: http://127.0.0.1:18083
+      BATCH_PROBE_MONGO_PASSWORD: ${BATCH_PROBE_MONGO_PASSWORD:?Required isolated MongoDB password}
     volumes:
       - ../..:/app:ro
       - /dev/null:/app/.env:ro
@@ -73,6 +88,8 @@ services:
       postgres:
         condition: service_healthy
       redis:
+        condition: service_healthy
+      mongo:
         condition: service_healthy
       clickhouse:
         condition: service_healthy

@@ -32,6 +32,9 @@ from reports.access import filter_authorized_executions, profile_source_grants
 from reports.tasks import reconcile_report_artifact_task
 from control_plane.models import DeadLetterTask
 from control_plane.views.dlq import load_dlq_entries
+from etl.source_health import source_health_results
+from help_center.access import control_guides
+from help_center.guides import daily_guide
 
 logger = logging.getLogger(__name__)
 
@@ -103,6 +106,7 @@ def dashboard_view(request):
     can_view_all_pipelines = has_profile_permission(request.user, "view_all_pipeline_runs")
     can_view_dlq = has_profile_permission(request.user, "view_dlq")
     can_view_cdc = has_profile_permission(request.user, "view_cdc")
+    can_view_sources = has_profile_permission(request.user, "view_sources")
     can_view_email_audit = has_profile_permission(request.user, "view_email_audit")
     can_view_file_deliveries = has_profile_permission(request.user, "view_file_deliveries")
     total_sources = SourceProfile.objects.count() if can_view_all_pipelines else len(source_ids)
@@ -142,8 +146,15 @@ def dashboard_view(request):
         'active_running_reports': active_running_reports,
         'recent_jobs': recent_jobs,
         'widget_prefs': prefs,
+        'daily_tip': daily_guide(control_guides(request.user)),
         'can_view_dlq': can_view_dlq,
         'can_view_cdc': can_view_cdc,
+        'source_health': (
+            source_health_results(
+                SourceProfile.objects.filter(pk__in=source_ids, is_active=True)
+                .select_related("batch_health").prefetch_related("tables").order_by("name")
+            ) if can_view_sources else []
+        ),
         'can_view_email_audit': can_view_email_audit,
         'can_view_file_deliveries': can_view_file_deliveries,
         'dlq_count': len(dlq_tasks),
@@ -449,7 +460,7 @@ def update_widget_preferences(request):
             is_visible = data.get('visible')
             allowed_widgets = (
                 'stats', 'pipelines', 'reports', 'history', 'dlq',
-                'cdc_failures', 'email_audit', 'file_deliveries',
+                'cdc_failures', 'email_audit', 'file_deliveries', 'tip',
             )
             if widget_key not in allowed_widgets or not isinstance(is_visible, bool):
                 return JsonResponse({'status': 'error', 'message': 'Invalid widget or visibility.'}, status=400)
@@ -479,6 +490,8 @@ def update_widget_preferences(request):
                 prefs.show_email_audit = is_visible
             elif widget_key == 'file_deliveries':
                 prefs.show_file_deliveries = is_visible
+            elif widget_key == 'tip':
+                prefs.show_tip = is_visible
                 
             prefs.save()
             return JsonResponse({'status': 'success'})

@@ -40,6 +40,7 @@
                                 {% else %}
                                     <span class="px-2.5 py-1 bg-red-500/10 border border-red-500/20 text-red-400 rounded-full text-xs font-semibold">Inactive</span>
                                 {% endif %}
+                                {% include 'control_plane/components/source_health.html' with cdc=source.connector_health batch=source.batch_connection_health %}
                             </td>
                             <td class="py-3.5 px-4">
                                 {% url 'control_plane:source_status' source.pk as status_url %}

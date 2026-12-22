@@ -11,7 +11,7 @@ from django.test import Client, TestCase, TransactionTestCase, override_settings
 from django.urls import reverse
 from django.utils import timezone
 
-from control_plane.models import ControlPlaneUser
+from control_plane.models import CdcConnectorHealthSnapshot, ControlPlaneUser, SourceProfile, SourceTable
 from operations_plane.log_store import LogStoreUnavailable
 from operations_plane.models import (
     OperationsLogAnalysis, OperationsLogSearch, OperationsPermission,
@@ -32,6 +32,26 @@ class OperationsProfileTests(TestCase):
 
     def allow(self, *permissions):
         self.profile.permissions.set(OperationsPermission.objects.filter(code__in=permissions))
+
+    def test_source_health_summary_requires_permission_and_does_not_expose_names(self):
+        source = SourceProfile.objects.create(
+            name="private source", host="remote", database_name="test", username="reader",
+            ingestion_mode="cdc",
+        )
+        SourceTable.objects.create(
+            source=source, table_name="items", primary_key_fields=["id"],
+        )
+        connector = f"reporthub-source-{source.pk}"
+        CdcConnectorHealthSnapshot.objects.create(
+            pk=1, available=True, checked_at=timezone.now(),
+            sources={str(source.pk): {"expected": [connector], "states": {connector: "FAILED"}}},
+        )
+        self.assertNotContains(self.client.get(reverse('operations_plane:dashboard')), 'Source health summary')
+        self.allow('view_source_health')
+        response = self.client.get(reverse('operations_plane:dashboard'))
+        self.assertContains(response, '1 unhealthy')
+        self.assertNotContains(response, source.name)
+        self.assertNotContains(response, connector)
 
     def test_navbar_uses_available_name_or_account_username(self):
         for first, last, expected in (

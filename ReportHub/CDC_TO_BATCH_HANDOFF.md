@@ -1,12 +1,12 @@
 # CDC and CDC-to-batch continuation handoff
 
-Last updated: 2026-12-14
+Last updated: 2026-12-22
 
 ## Goal and current status
 
 This is the working checklist and cross-session source of truth for CDC progress,
-CDC-to-batch work and the next task. MongoDB CDC parity with the relational
-sources is the current priority. Update its checkboxes and next-task section as
+CDC-to-batch work and the next task. The current request is switching in both
+directions for all database types, including MongoDB. Update its checkboxes and next-task section as
 work is completed; reflect overall milestones in [ROADMAP.md](./ROADMAP.md).
 Operational details are in [README.md](./README.md). Logging progress and its
 separate next steps are tracked in
@@ -28,9 +28,52 @@ request stopped. Do not use cleanup against production or shared resources.
 
 ## Next task
 
-**Prioritize MongoDB CDC parity.** Keep MongoDB CDC disabled until the
-end-to-end tests pass; preserve existing batch sources and the mode-change gate.
-Check the worktree and service state before starting.
+December 22: the private CDC-to-batch pending-cutover primitive now compares
+staged rows with the active warehouse table in both directions, including
+duplicate counts and CDC tombstone handling. It refuses to proceed if the
+values differ, even when row counts match. A real PostgreSQL CDC stream test
+reproduced stale staged data, confirmed the rejection, then restaged and
+published matching rows through private test-only primitives. Live ClickHouse
+checks also covered duplicates, missing rows and tombstones; 38 grouped tests
+and two additional edge-case tests passed. The deployment gate remains closed.
+Matching the warehouse does not prove that it has caught up with the source or
+that a delayed writer cannot change either table after comparison. The full
+comparison scans the tables and its large-table cost is unmeasured.
+
+Follow-up: private exchange now repeats the comparison immediately before
+committing its in-flight marker. Private generation publication checks the
+active table UUID and compares each candidate against the active table before
+changing metadata. Live tests first reproduced publication of different
+same-count stage/candidate values and changes to the active table after the
+initial check; they now reject those cases, as well as a replaced active table.
+A grouped run of 56 tests passed, including live ClickHouse and a PostgreSQL
+CDC stream. A further live check verified equal NULL values and rejected
+adjacent 64-bit integers above the exact floating-point range. This still does
+not cover writes after the final comparison,
+cross-table snapshot consistency, source lag or delayed external requests.
+The deployment fence and UI switch remain closed.
+
+The Control Plane now offers confirmed restaging of all tables during
+preparation, retaining old tables and rejecting locked or cutover-related
+checkpoints. A PostgreSQL live stream reproduced stale staging, invoked the
+Control Plane action, then ran the staging task synchronously against the real
+source and ClickHouse before verification; task dispatch itself was mocked.
+The grouped 73-test run included a real PostgreSQL checkpoint-lock rejection.
+This is not a switch and does not prove freshness or fence delayed writes.
+
+**Continue source-wide switching in both directions for all supported database
+types.** Resolve freshness, worker/client fencing and uncertain external
+requests before enabling CDC-to-batch; batch-to-CDC also requires a coordinated
+snapshot and publication. MongoDB CDC requires its separate parity work below.
+Keep all unfinished mode-change gates closed. Check the worktree and service
+state before starting.
+
+December 22 stopping checkpoint: changes remain uncommitted, including new
+files; preserve them. The 73-test restaging group passed, including a real
+PostgreSQL CDC stream and a checkpoint-lock test. The 56-test publication group
+passed, and the Help suite passed 23 tests. No tracked shell command is still
+running. Services were not stopped or restarted for this checkpoint; check
+worker code versions and task state before further live work.
 
 Stopping checkpoint, December 10: changes are uncommitted, including new
 files; preserve the existing worktree. Migration `0057` is applied to the

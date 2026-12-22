@@ -20,6 +20,62 @@ The unchecked items below are proposals, not implemented capabilities. Existing 
 
 ## Current checkpoint (2026-12-14)
 
+- December 22: CDC-to-batch pending cutover now rejects staged rows that differ
+  from the active warehouse, including equal-count value changes, duplicates
+  and missing rows. An isolated PostgreSQL CDC stream reproduced and rejected a
+  stale snapshot before restaging. This is a private safeguard, not an enabled
+  switch: matching data does not prove source freshness or fence delayed writes,
+  and full-comparison performance on large tables is unmeasured.
+- December 22 follow-up: private exchange and generation publication repeat
+  the data comparison before acting; generation publication also checks the
+  active table UUID. Live tests reproduce and reject changes after preparation.
+  A 56-test group passed, including a PostgreSQL CDC stream. Concurrent or
+  delayed writes can still race the checks; switching remains disabled.
+- December 22: the Control Plane can request fresh staging during preparation
+  without cancelling the transition; old staging tables remain. A live
+  PostgreSQL CDC test exercised the action and synchronous staging task,
+  and a real checkpoint-lock test rejected concurrent restaging. This does not
+  enable switching or establish a write fence.
+- December 22: periodic read-only checks now record current CDC connector
+  states and batch source/ClickHouse connectivity; authorized Control Plane
+  users see source details and an Operations permission gates aggregate counts.
+  Stale or unavailable checks show unknown. A live worker check identified
+  sources 5 and 6 as unhealthy and the MongoDB batch fixture as reachable;
+  direct connection checks also passed against the five local fixture drivers.
+  These checks do not prove data freshness or capture dedicated batch execution
+  history, and do not yet measure connector lag or source-log retention.
+- December 22: isolated MySQL and SQL Server probes deliberately expired
+  source history, rebuilt tables through a real CDC worker, and verified rows
+  plus later inserts, updates and deletes. The SQL Server probe also rebuilt
+  an empty table and verified a later insert. All 20 local MySQL and 13 local
+  SQL Server tables were rebuilt in small groups; source and warehouse primary
+  keys matched after each rebuild. Connector health reported 20 and 13 running
+  connectors respectively, and one real CDC worker cycle for each source
+  completed with zero events. These point-in-time checks do not prove full
+  live row-value parity, continuous freshness or production-scale recovery.
+  Failed and superseded connectors and old warehouse tables remain.
+- Searchable, permission-filtered Help is available in both planes with
+  separate guide catalogs. Local AI can select only authorized guides; it does
+  not diagnose live systems or execute actions. More guides, operational
+  usability feedback and ongoing content maintenance remain future work.
+- December 22: bounded SQL and MongoDB batch pages now preserve nullable large
+  integer values rather than rounding them through a floating-point dataframe.
+  The same SQL fix applies to experimental CDC-to-batch staging; it does not
+  open the cutover gate. A grouped run of 64 batch, routing and staging tests
+  passed against a unique PostgreSQL test database, with SQLite source reads
+  and mocked ClickHouse. Decimal columns still map to `Float64`. The running
+  workers were started before this fix and must be safely reloaded to use it.
+- An isolated Kafka-unavailable probe verified exact nullable large integers
+  from SQL and MongoDB into ClickHouse over three pages, and repeated the SQL
+  scenario with 10,003 PostgreSQL rows and a real Celery worker processing five
+  bounded tasks. The MongoDB and SQLite paths called tasks locally; production-scale
+  behavior and the remaining database drivers still need live validation.
+- December 22 restart: ReportHub and fixtures were started without resetting
+  volumes; both login pages responded and all ten workers answered. Kafka
+  Connect reported four failed tasks for the local MySQL and SQL Server CDC
+  sources, with trace indicators of unavailable retained history. Connector
+  status does not establish catch-up or warehouse freshness. Investigate and
+  validate recovery before relying on those sources; do not reset offsets.
 - ReportHub, ScanHub and the test fixtures were stopped after all ten workers
   reported no active, reserved or scheduled tasks. Containers and data volumes
   were preserved. CDC is paused; verify source-log retention and connector

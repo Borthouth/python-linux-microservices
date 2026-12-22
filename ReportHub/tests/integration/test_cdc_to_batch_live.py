@@ -9,15 +9,22 @@ import clickhouse_connect
 import sqlalchemy as sa
 from django.conf import settings
 from django.contrib.auth import get_user_model
-from django.db import close_old_connections
+from django.db import close_old_connections, transaction
 from django.test import Client, TransactionTestCase, override_settings
 from django.urls import reverse
 
 from control_plane.models import (
     CdcToBatchTableCheckpoint,
     CdcToBatchTransition,
+    ControlPlanePermission,
+    ControlPlaneProfile,
+    ControlPlaneProfileMembership,
+    ControlPlaneProfilePermission,
+    ControlPlaneProfileSourceAccess,
+    ControlPlaneUser,
     DbChoice,
     IngestionMode,
+    Role,
     SourceField,
     SourceProfile,
     SourceTable,
@@ -69,10 +76,10 @@ class CdcToBatchLiveCutoverTests(TransactionTestCase):
         self.active_name = clickhouse_table_name(
             self.source.pk, self.table.schema_name, self.table.table_name
         )
-        self._create_table(self.active_name)
+        self._create_table(self.active_name, cdc=True)
         self._create_table(self.checkpoint.staging_table)
         self.client.command(
-            f"INSERT INTO {quote_clickhouse_identifier(self.active_name)} VALUES (1)"
+            f"INSERT INTO {quote_clickhouse_identifier(self.active_name)} (id) VALUES (2)"
         )
         self.client.command(
             f"INSERT INTO {quote_clickhouse_identifier(self.checkpoint.staging_table)} VALUES (2)"
@@ -87,10 +94,126 @@ class CdcToBatchLiveCutoverTests(TransactionTestCase):
         )
         self.checkpoint.save()
 
-    def _create_table(self, name):
+    def _create_table(self, name, *, cdc=False):
         quoted = quote_clickhouse_identifier(name)
-        self.client.command(f"CREATE TABLE {quoted} (id Int64) ENGINE = MergeTree ORDER BY tuple()")
+        if cdc:
+            self.client.command(
+                f"CREATE TABLE {quoted} (id Int64, _cdc_version UInt64 DEFAULT 1, "
+                "_cdc_deleted UInt8 DEFAULT 0) ENGINE = ReplacingMergeTree(_cdc_version) ORDER BY id"
+            )
+        else:
+            self.client.command(f"CREATE TABLE {quoted} (id Int64) ENGINE = MergeTree ORDER BY tuple()")
         self.addCleanup(self.client.command, f"DROP TABLE IF EXISTS {quoted} SYNC")
+
+    def _login_transition_admin(self):
+        admin = get_user_model().objects.create_user(username="live-transition-admin", is_staff=True)
+        account = ControlPlaneUser.objects.create(auth_user=admin, username="live-transition-admin")
+        profile = ControlPlaneProfile.objects.create(name="Live cutover test")
+        ControlPlaneProfileMembership.objects.create(user=account, profile=profile)
+        for code in ("manage_cdc_transition", "manage_sources"):
+            ControlPlanePermission.objects.get_or_create(
+                code=code, defaults={"name": code, "category": "Tests"},
+            )
+            ControlPlaneProfilePermission.objects.create(profile=profile, permission_id=code)
+        ControlPlaneProfileSourceAccess.objects.create(
+            profile=profile, source=self.source, role=Role.ADMIN,
+        )
+        web = Client()
+        web.force_login(admin)
+        return web
+
+    def test_pending_cutover_rejects_different_values_with_same_row_count(self):
+        stage = quote_clickhouse_identifier(self.checkpoint.staging_table)
+        self.client.command(f"TRUNCATE TABLE {stage}")
+        self.client.command(f"INSERT INTO {stage} VALUES (3)")
+        with self.assertRaisesRegex(RuntimeError, "staged data differs"):
+            _mark_cdc_to_batch_cutover_pending(self.transition.pk)
+        self.transition.refresh_from_db()
+        self.source.refresh_from_db()
+        self.assertEqual(self.transition.status, CdcToBatchTransition.Status.PREPARING)
+        self.assertEqual(self.source.ingestion_mode, IngestionMode.CDC)
+
+    def test_pending_cutover_detects_duplicate_rows(self):
+        stage = quote_clickhouse_identifier(self.checkpoint.staging_table)
+        self.client.command(f"INSERT INTO {stage} VALUES (2)")
+        self.checkpoint.staging_row_count = 2
+        self.checkpoint.save(update_fields=["staging_row_count"])
+        with self.assertRaisesRegex(RuntimeError, "staged data differs"):
+            _mark_cdc_to_batch_cutover_pending(self.transition.pk)
+
+    def test_pending_cutover_detects_missing_staged_row(self):
+        active = quote_clickhouse_identifier(self.active_name)
+        self.client.command(f"INSERT INTO {active} (id) VALUES (3)")
+        with self.assertRaisesRegex(RuntimeError, "staged data differs"):
+            _mark_cdc_to_batch_cutover_pending(self.transition.pk)
+
+    def test_pending_cutover_ignores_deleted_cdc_rows(self):
+        active = quote_clickhouse_identifier(self.active_name)
+        self.client.command(f"INSERT INTO {active} VALUES (3, 1, 0), (3, 2, 1)")
+        result = _mark_cdc_to_batch_cutover_pending(self.transition.pk)
+        self.assertEqual(result.status, CdcToBatchTransition.Status.CUTOVER_PENDING)
+
+    def test_pending_cutover_compares_nullable_large_integer_values(self):
+        SourceField.objects.create(table=self.table, field_name="amount", data_type="BIGINT")
+        active = quote_clickhouse_identifier(self.active_name)
+        stage = quote_clickhouse_identifier(self.checkpoint.staging_table)
+        self.client.command(f"ALTER TABLE {active} ADD COLUMN amount Nullable(Int64)")
+        self.client.command(f"ALTER TABLE {stage} ADD COLUMN amount Nullable(Int64)")
+        self.client.command(
+            f"INSERT INTO {active} (id, _cdc_version, amount) "
+            "VALUES (2, 2, 9007199254740993), (4, 1, NULL)"
+        )
+        self.client.command(f"TRUNCATE TABLE {stage}")
+        self.client.command(f"INSERT INTO {stage} VALUES (2, 9007199254740992), (4, NULL)")
+        self.checkpoint.staging_row_count = 2
+        self.checkpoint.staging_schema = _field_signature(
+            self.source, _stage_fields(self.source, self.table), self.table
+        )
+        self.checkpoint.save(update_fields=["staging_row_count", "staging_schema"])
+
+        with self.assertRaisesRegex(RuntimeError, "staged data differs"):
+            _mark_cdc_to_batch_cutover_pending(self.transition.pk)
+
+        self.client.command(f"TRUNCATE TABLE {stage}")
+        self.client.command(f"INSERT INTO {stage} VALUES (2, 9007199254740993), (4, NULL)")
+        result = _mark_cdc_to_batch_cutover_pending(self.transition.pk)
+        self.assertEqual(result.status, CdcToBatchTransition.Status.CUTOVER_PENDING)
+
+    @patch("control_plane.views.cdc_transition.stage_cdc_to_batch_transition_task.apply_async")
+    def test_restage_refuses_a_locked_staging_checkpoint(self, enqueue):
+        web = self._login_transition_admin()
+        locked, release = Event(), Event()
+
+        def hold_checkpoint():
+            close_old_connections()
+            try:
+                with transaction.atomic():
+                    CdcToBatchTableCheckpoint.objects.select_for_update().get(pk=self.checkpoint.pk)
+                    locked.set()
+                    if not release.wait(10):
+                        raise TimeoutError("Checkpoint release timed out.")
+            finally:
+                close_old_connections()
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            holder = pool.submit(hold_checkpoint)
+            try:
+                self.assertTrue(locked.wait(10))
+                response = web.post(
+                    reverse("control_plane:source_cdc_to_batch_staging", args=[self.source.pk]),
+                    {
+                        "action": "restage", "confirm": "yes",
+                        "transition": str(self.transition.generation),
+                    },
+                    follow=True,
+                )
+                self.assertContains(response, "A table may still be staging")
+            finally:
+                release.set()
+            holder.result(timeout=10)
+        self.checkpoint.refresh_from_db()
+        self.assertEqual(self.checkpoint.status, CdcToBatchTableCheckpoint.Status.STAGED)
+        enqueue.assert_not_called()
 
     def test_staging_uses_synchronous_clickhouse_inserts(self):
         engine = sa.create_engine("sqlite://")
@@ -150,7 +273,7 @@ class CdcToBatchLiveCutoverTests(TransactionTestCase):
             self.client.query(
                 f"SELECT id FROM {quote_clickhouse_identifier(self.checkpoint.staging_table)}"
             ).result_rows,
-            [(1,)],
+            [(2,)],
         )
         self.assertEqual(
             _run_cdc_to_batch_cutover_step(self.transition.pk),
@@ -169,6 +292,28 @@ class CdcToBatchLiveCutoverTests(TransactionTestCase):
             ).result_rows,
             [(2,)],
         )
+
+    def test_exchange_rejects_active_change_after_preparation(self):
+        _mark_cdc_to_batch_cutover_pending(self.transition.pk)
+        self.client.command(
+            f"INSERT INTO {quote_clickhouse_identifier(self.active_name)} (id) VALUES (3)"
+        )
+        with self.assertRaisesRegex(RuntimeError, "staged data differs"):
+            _run_cdc_to_batch_cutover_step(self.transition.pk)
+        self.checkpoint.refresh_from_db()
+        self.assertFalse(self.checkpoint.cutover_command_inflight)
+        self.assertEqual(_clickhouse_table_uuid(self.client, self.active_name), self.old_uuid)
+
+    def test_exchange_rejects_stage_change_after_preparation(self):
+        _mark_cdc_to_batch_cutover_pending(self.transition.pk)
+        stage = quote_clickhouse_identifier(self.checkpoint.staging_table)
+        self.client.command(f"TRUNCATE TABLE {stage}")
+        self.client.command(f"INSERT INTO {stage} VALUES (3)")
+        with self.assertRaisesRegex(RuntimeError, "staged data differs"):
+            _run_cdc_to_batch_cutover_step(self.transition.pk)
+        self.checkpoint.refresh_from_db()
+        self.assertFalse(self.checkpoint.cutover_command_inflight)
+        self.assertEqual(_clickhouse_table_uuid(self.client, self.active_name), self.old_uuid)
 
     def test_lost_exchange_response_blocks_retry(self):
         _mark_cdc_to_batch_cutover_pending(self.transition.pk)
@@ -209,7 +354,7 @@ class CdcToBatchLiveCutoverTests(TransactionTestCase):
         self.addCleanup(self.client.command, f"DROP TABLE IF EXISTS {quoted_candidate} SYNC")
         _finalize_cdc_to_batch_generation(self.transition.pk)
         self.client.command(
-            f"INSERT INTO {quote_clickhouse_identifier(self.active_name)} VALUES (3)"
+            f"INSERT INTO {quote_clickhouse_identifier(self.active_name)} (id) VALUES (3)"
         )
         self.client.command(
             f"INSERT INTO {quote_clickhouse_identifier(self.checkpoint.staging_table)} VALUES (4)"
@@ -222,6 +367,64 @@ class CdcToBatchLiveCutoverTests(TransactionTestCase):
         self.assertEqual(self.checkpoint.status, CdcToBatchTableCheckpoint.Status.CUTOVER)
         self.assertEqual(self.client.query(f"SELECT id FROM {quoted_candidate}").result_rows, [(2,)])
         self.assertEqual(_clickhouse_table_uuid(self.client, self.active_name), self.old_uuid)
+
+    def test_generation_publication_rejects_active_change_after_preparation(self):
+        _mark_cdc_to_batch_cutover_pending(self.transition.pk)
+        candidate = _copy_cdc_to_batch_generation(self.checkpoint.pk)
+        self.addCleanup(
+            self.client.command,
+            f"DROP TABLE IF EXISTS {quote_clickhouse_identifier(candidate.generation_table)} SYNC",
+        )
+        self.client.command(
+            f"INSERT INTO {quote_clickhouse_identifier(self.active_name)} (id) VALUES (3)"
+        )
+        with self.assertRaisesRegex(RuntimeError, "staged data differs"):
+            _finalize_cdc_to_batch_generation(self.transition.pk)
+        self.source.refresh_from_db()
+        self.assertEqual(self.source.ingestion_mode, IngestionMode.CDC)
+
+    def test_generation_publication_rejects_stage_change_after_preparation(self):
+        _mark_cdc_to_batch_cutover_pending(self.transition.pk)
+        stage = quote_clickhouse_identifier(self.checkpoint.staging_table)
+        self.client.command(f"TRUNCATE TABLE {stage}")
+        self.client.command(f"INSERT INTO {stage} VALUES (3)")
+        candidate = _copy_cdc_to_batch_generation(self.checkpoint.pk)
+        self.addCleanup(
+            self.client.command,
+            f"DROP TABLE IF EXISTS {quote_clickhouse_identifier(candidate.generation_table)} SYNC",
+        )
+        with self.assertRaisesRegex(RuntimeError, "staged data differs"):
+            _finalize_cdc_to_batch_generation(self.transition.pk)
+        self.source.refresh_from_db()
+        self.assertEqual(self.source.ingestion_mode, IngestionMode.CDC)
+
+    def test_generation_publication_rejects_candidate_change_after_copy(self):
+        _mark_cdc_to_batch_cutover_pending(self.transition.pk)
+        candidate = _copy_cdc_to_batch_generation(self.checkpoint.pk)
+        name = quote_clickhouse_identifier(candidate.generation_table)
+        self.addCleanup(self.client.command, f"DROP TABLE IF EXISTS {name} SYNC")
+        self.client.command(f"TRUNCATE TABLE {name}")
+        self.client.command(f"INSERT INTO {name} VALUES (3)")
+        with self.assertRaisesRegex(RuntimeError, "staged data differs"):
+            _finalize_cdc_to_batch_generation(self.transition.pk)
+        self.source.refresh_from_db()
+        self.assertEqual(self.source.ingestion_mode, IngestionMode.CDC)
+
+    def test_generation_publication_rejects_replaced_active_table(self):
+        _mark_cdc_to_batch_cutover_pending(self.transition.pk)
+        candidate = _copy_cdc_to_batch_generation(self.checkpoint.pk)
+        self.addCleanup(
+            self.client.command,
+            f"DROP TABLE IF EXISTS {quote_clickhouse_identifier(candidate.generation_table)} SYNC",
+        )
+        active = quote_clickhouse_identifier(self.active_name)
+        self.client.command(f"DROP TABLE {active} SYNC")
+        self._create_table(self.active_name, cdc=True)
+        self.client.command(f"INSERT INTO {active} (id) VALUES (2)")
+        with self.assertRaisesRegex(RuntimeError, "active ClickHouse table changed"):
+            _finalize_cdc_to_batch_generation(self.transition.pk)
+        self.source.refresh_from_db()
+        self.assertEqual(self.source.ingestion_mode, IngestionMode.CDC)
 
     def test_superseded_delayed_copy_cannot_publish(self):
         _mark_cdc_to_batch_cutover_pending(self.transition.pk)
@@ -335,9 +538,7 @@ class CdcToBatchLiveCutoverTests(TransactionTestCase):
             finally:
                 close_old_connections()
 
-        admin = get_user_model().objects.create_user(username="live-cancel", is_staff=True)
-        web = Client()
-        web.force_login(admin)
+        web = self._login_transition_admin()
         with patch("etl.cdc_to_batch.clickhouse_connect.get_client", side_effect=get_client):
             with ThreadPoolExecutor(max_workers=1) as pool:
                 future = pool.submit(copy)
