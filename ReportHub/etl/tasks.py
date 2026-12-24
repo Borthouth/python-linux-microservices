@@ -26,6 +26,7 @@ from pymongo import MongoClient
 from control_plane.models import (
     CdcExecutionFailure,
     CdcSourceExternalOperation,
+    CdcSourceRebaseline,
     CdcTableRebuild,
     CdcToBatchTableCheckpoint,
     CdcToBatchTransition,
@@ -42,6 +43,7 @@ from control_plane.utils import set_task_progress
 from config.clickhouse_queries import cancel_clickhouse_query
 from config.logging import JsonLogFormatter
 from control_plane.metadata_guard import source_metadata_write_guard
+from etl import cdc_rebaseline_gate
 from etl.progress import (
     CONNECTING_TO_SOURCE,
     INITIALIZING_INGESTION,
@@ -62,6 +64,11 @@ if redis.call("GET", KEYS[1]) == ARGV[1] then
 end
 return 0
 """
+
+logger = logging.getLogger(__name__)
+
+class _CdcRebuildOperationInFlight(RuntimeError):
+    pass
 
 
 @shared_task(queue="queue_periodic")
@@ -822,6 +829,8 @@ def _batch_selected_fields(profile, table, required_fields_by_table):
     )
     if mappings.exists():
         selected = mappings.filter(is_enabled=True).values_list('field_name', flat=True)
+        if not selected.exists():
+            return []
         return list(table.fields.filter(
             Q(field_name__in=selected) | Q(field_name__in=required)
         ))
@@ -1572,8 +1581,10 @@ def ingest_source_to_clickhouse_task(
                     self.request.id or "",
                 ):
                     return _run_cdc_mode_refresh(self, source_pk, batch_options)
-            except CdcExternalOperationCutoverPending:
-                return _skip_cdc_cutover_pending(self, source_pk, "refresh")
+            except CdcExternalOperationCutoverPending as exc:
+                return _skip_cdc_cutover_pending(
+                    self, source_pk, "refresh", reason=str(exc),
+                )
         return _ingest_source_to_clickhouse_batch(self, source_pk, **batch_options)
     except Exception as exc:
         status = (
@@ -1593,18 +1604,20 @@ def ingest_source_to_clickhouse_task(
         raise
 
 
-def _skip_cdc_cutover_pending(task, source_pk, operation, source_name=None):
+def _skip_cdc_cutover_pending(
+    task, source_pk, operation, source_name=None,
+    reason="CDC-to-batch cutover is pending.",
+):
     set_task_progress(
         task.request.id, percentage=0, status="SKIPPED",
-        error="CDC-to-batch cutover is pending.",
+        error=reason,
     )
     get_etl_logger().info(
-        "Skipped CDC %s for source %s: CDC-to-batch cutover is pending.",
-        operation, source_pk,
+        "Skipped CDC %s for source %s: %s", operation, source_pk, reason,
     )
     if source_name is None:
         source_name = SourceProfile.objects.get(pk=source_pk).name
-    return f"CDC {operation} skipped for {source_name}: CDC-to-batch cutover is pending."
+    return f"CDC {operation} skipped for {source_name}: {reason}"
 
 
 def _run_cdc_mode_refresh(task, source_pk, batch_options):
@@ -1619,6 +1632,18 @@ def _run_cdc_mode_refresh(task, source_pk, batch_options):
             status=CdcToBatchTransition.Status.CUTOVER_PENDING,
         ).exists():
             return _skip_cdc_cutover_pending(task, source_pk, "refresh", locked_source.name)
+        if CdcSourceRebaseline.objects.filter(
+            source_id=source_pk,
+            status__in=[
+                CdcSourceRebaseline.Status.QUEUED,
+                CdcSourceRebaseline.Status.RUNNING,
+                CdcSourceRebaseline.Status.BLOCKED,
+            ],
+        ).exists():
+            return _skip_cdc_cutover_pending(
+                task, source_pk, "refresh", locked_source.name,
+                reason="A source-wide CDC rebaseline is active.",
+            )
         return _ingest_source_to_clickhouse_batch(task, source_pk, **batch_options)
 
 
@@ -1641,8 +1666,10 @@ def _run_scheduled_cdc_ingestion(
                 return _run_scheduled_cdc_ingestion_locked(
                     task, source_pk, batch_size=batch_size, task_queue=task_queue
                 )
-    except CdcExternalOperationCutoverPending:
-        return _skip_cdc_cutover_pending(task, source_pk, "ingestion")
+    except CdcExternalOperationCutoverPending as exc:
+        return _skip_cdc_cutover_pending(
+            task, source_pk, "ingestion", reason=str(exc),
+        )
 
 
 def _run_scheduled_cdc_ingestion_locked(
@@ -1733,6 +1760,22 @@ def _run_scheduled_cdc_ingestion_locked(
             )
             return f"CDC ingestion skipped for {profile.name}: CDC-to-batch cutover is pending."
 
+        if CdcSourceRebaseline.objects.filter(
+            source_id=source_pk,
+            status__in=[
+                CdcSourceRebaseline.Status.QUEUED,
+                CdcSourceRebaseline.Status.RUNNING,
+                CdcSourceRebaseline.Status.BLOCKED,
+            ],
+        ).exists():
+            return _skip_cdc_cutover_pending(
+                task,
+                source_pk,
+                "ingestion",
+                source_name=profile.name,
+                reason="A source-wide CDC rebaseline is active.",
+            )
+
         profile.last_sync_status = SyncStatus.RUNNING
         profile.last_sync_error = ""
         profile.save(update_fields=["last_sync_status", "last_sync_error"])
@@ -1761,6 +1804,7 @@ def _run_scheduled_cdc_ingestion_locked(
             profile,
             ch_client,
             batch_size=batch_size,
+            validate_topic_history=True,
         )
         has_polling_tables = any(
             not source_table.primary_key_fields
@@ -2065,9 +2109,37 @@ def execute_cdc_to_batch_transition_task(transition_pk, batch_size=None):
 
 
 @shared_task(bind=True, queue="queue_cdc")
-def rebuild_cdc_table_task(self, source_table_pk, rebuild_pk=None):
-    if not getattr(settings, "CDC_EXTERNAL_OPERATION_TRACKING", False):
-        return _rebuild_cdc_table(self, source_table_pk, rebuild_pk)
+def rebuild_cdc_table_task(
+    self, source_table_pk, rebuild_pk=None, source_rebaseline_pk=None,
+):
+    if source_rebaseline_pk is not None:
+        try:
+            cdc_rebaseline_gate.require_deployment_fence()
+        except cdc_rebaseline_gate.CdcSourceRebaselineDeploymentFenceUnavailable as error:
+            CdcSourceRebaseline.objects.filter(
+                pk=source_rebaseline_pk,
+                status=CdcSourceRebaseline.Status.RUNNING,
+                current_rebuild_id=rebuild_pk,
+                current_rebuild__source_table_id=source_table_pk,
+            ).update(
+                status=CdcSourceRebaseline.Status.BLOCKED,
+                last_error=str(error),
+                completed_at=timezone.now(),
+                updated_at=timezone.now(),
+            )
+            raise
+    tracking_enabled = getattr(settings, "CDC_EXTERNAL_OPERATION_TRACKING", False)
+    if source_rebaseline_pk is not None and not tracking_enabled:
+        raise RuntimeError(
+            "A source-wide CDC rebaseline requires CDC external-operation tracking."
+        )
+    if not tracking_enabled:
+        return _rebuild_cdc_table(
+            self,
+            source_table_pk,
+            rebuild_pk,
+            source_rebaseline_pk=source_rebaseline_pk,
+        )
     try:
         source_pk = SourceTable.objects.values_list("source_id", flat=True).get(
             pk=source_table_pk
@@ -2075,10 +2147,17 @@ def rebuild_cdc_table_task(self, source_table_pk, rebuild_pk=None):
     except SourceTable.DoesNotExist as exc:
         raise ValueError(f"Source table {source_table_pk} does not exist.") from exc
     with _track_cdc_external_operation(
-        source_pk, CdcSourceExternalOperation.Kind.REBUILD, self.request.id or ""
+        source_pk,
+        CdcSourceExternalOperation.Kind.REBUILD,
+        self.request.id or "",
+        source_rebaseline_pk=source_rebaseline_pk,
     ):
         return _rebuild_cdc_table(
-            self, source_table_pk, rebuild_pk, expected_source_pk=source_pk
+            self,
+            source_table_pk,
+            rebuild_pk,
+            expected_source_pk=source_pk,
+            source_rebaseline_pk=source_rebaseline_pk,
         )
 
 
@@ -2099,12 +2178,82 @@ def create_cdc_table_rebuild_record(table):
     )
 
 
-def _rebuild_cdc_table(self, source_table_pk, rebuild_pk=None, *, expected_source_pk=None):
+def _claim_cdc_rebuild_snapshot_batch(rebuild_pk):
+    batch_id = uuid4().hex
+    with transaction.atomic():
+        recovery = CdcTableRebuild.objects.select_for_update().get(pk=rebuild_pk)
+        if recovery.status == CdcTableRebuild.Status.SUCCEEDED:
+            return None
+        if recovery.status not in {
+            CdcTableRebuild.Status.SNAPSHOTTING,
+            CdcTableRebuild.Status.CUTOVER_PENDING,
+        }:
+            raise RuntimeError(
+                f"CDC rebuild {recovery.pk} is no longer active."
+            )
+        if recovery.cutover_command_inflight:
+            raise _CdcRebuildOperationInFlight(
+                f"CDC rebuild {recovery.pk} has an unresolved ClickHouse "
+                f"cutover command ({recovery.cutover_command_id}); "
+                "snapshot consumption is blocked."
+            )
+        if recovery.snapshot_batch_inflight:
+            raise _CdcRebuildOperationInFlight(
+                f"CDC rebuild {recovery.pk} has an unresolved snapshot batch "
+                f"({recovery.snapshot_batch_id}); automatic retry is blocked."
+            )
+        recovery.snapshot_batch_inflight = True
+        recovery.snapshot_batch_id = batch_id
+        recovery.snapshot_batch_started_at = timezone.now()
+        recovery.save(update_fields=[
+            "snapshot_batch_inflight",
+            "snapshot_batch_id",
+            "snapshot_batch_started_at",
+            "updated_at",
+        ])
+    return batch_id
+
+
+def _release_cdc_rebuild_snapshot_batch(rebuild_pk, batch_id):
+    with transaction.atomic():
+        recovery = CdcTableRebuild.objects.select_for_update().get(pk=rebuild_pk)
+        if (
+            not recovery.snapshot_batch_inflight
+            or recovery.snapshot_batch_id != batch_id
+            or recovery.status not in {
+                CdcTableRebuild.Status.SNAPSHOTTING,
+                CdcTableRebuild.Status.CUTOVER_PENDING,
+            }
+        ):
+            raise RuntimeError(
+                f"CDC rebuild {recovery.pk} snapshot batch ownership changed "
+                "before completion."
+            )
+        recovery.snapshot_batch_inflight = False
+        recovery.snapshot_batch_id = ""
+        recovery.snapshot_batch_started_at = None
+        recovery.save(update_fields=[
+            "snapshot_batch_inflight",
+            "snapshot_batch_id",
+            "snapshot_batch_started_at",
+            "updated_at",
+        ])
+
+
+def _rebuild_cdc_table(
+    self,
+    source_table_pk,
+    rebuild_pk=None,
+    *,
+    expected_source_pk=None,
+    source_rebaseline_pk=None,
+):
     from etl.cdc import (
         _clickhouse_table_uuid,
         _create_cdc_table,
         _ensure_connector_config,
         _required_field_names,
+        _save_rebuild_batch_checkpoint,
         consume_cdc_table_rebuild_batch,
     )
     from reports.query_builder import quote_clickhouse_identifier
@@ -2152,6 +2301,17 @@ def _rebuild_cdc_table(self, source_table_pk, rebuild_pk=None, *, expected_sourc
                 "Cannot start or resume a CDC table rebuild while a "
                 "CDC-to-batch transition is active."
             )
+        if source_rebaseline_pk is None and CdcSourceRebaseline.objects.filter(
+            source=profile,
+            status__in=[
+                CdcSourceRebaseline.Status.QUEUED,
+                CdcSourceRebaseline.Status.RUNNING,
+                CdcSourceRebaseline.Status.BLOCKED,
+            ],
+        ).exists():
+            raise RuntimeError(
+                "A source-wide CDC rebaseline is active; independent table rebuilds are blocked."
+            )
         if rebuild_pk is None:
             recovery = table.cdc_rebuilds.filter(
                 status__in=active_statuses
@@ -2164,12 +2324,34 @@ def _rebuild_cdc_table(self, source_table_pk, rebuild_pk=None, *, expected_sourc
                 pk=rebuild_pk,
                 source_table=table,
             )
+        if source_rebaseline_pk is not None and not (
+            CdcSourceRebaseline.objects.filter(
+                pk=source_rebaseline_pk,
+                source_id=profile.pk,
+                status=CdcSourceRebaseline.Status.RUNNING,
+                current_rebuild_id=recovery.pk,
+            ).exists()
+        ):
+            raise RuntimeError(
+                "The CDC table rebuild is not the active child of this source-wide "
+                "rebaseline."
+            )
 
     if recovery.status == CdcTableRebuild.Status.SUCCEEDED:
         return f"CDC rebuild {recovery.pk} already succeeded."
     if recovery.status == CdcTableRebuild.Status.FAILED:
         raise RuntimeError(
             f"CDC rebuild {recovery.pk} failed: {recovery.last_error}"
+        )
+    if recovery.snapshot_batch_inflight:
+        raise _CdcRebuildOperationInFlight(
+            f"CDC rebuild {recovery.pk} has an unresolved snapshot batch "
+            f"({recovery.snapshot_batch_id}); automatic retry is blocked."
+        )
+    if recovery.cutover_command_inflight:
+        raise _CdcRebuildOperationInFlight(
+            f"CDC rebuild {recovery.pk} has an unresolved ClickHouse cutover "
+            f"command ({recovery.cutover_command_id}); automatic retry is blocked."
         )
 
     ch_client = clickhouse_connect.get_client(
@@ -2179,6 +2361,8 @@ def _rebuild_cdc_table(self, source_table_pk, rebuild_pk=None, *, expected_sourc
         password=getattr(settings, "CLICKHOUSE_PASSWORD", ""),
         settings=_clickhouse_ingestion_settings(),
     )
+    snapshot_batch_id = None
+    cutover_command_id = ""
     try:
         database_engine = ch_client.query(
             "SELECT engine FROM system.databases "
@@ -2189,6 +2373,10 @@ def _rebuild_cdc_table(self, source_table_pk, rebuild_pk=None, *, expected_sourc
                 "Safe CDC table replacement requires an Atomic ClickHouse database."
             )
 
+        snapshot_batch_id = _claim_cdc_rebuild_snapshot_batch(recovery.pk)
+        if snapshot_batch_id is None:
+            return f"CDC rebuild {recovery.pk} already succeeded."
+        recovery.refresh_from_db()
         active_table_name = source_table_clickhouse_name(table)
         active_uuid = _clickhouse_table_uuid(ch_client, active_table_name)
         if not recovery.active_table_checked:
@@ -2199,11 +2387,10 @@ def _rebuild_cdc_table(self, source_table_pk, rebuild_pk=None, *, expected_sourc
                 )
             recovery.active_uuid_before = active_uuid
             recovery.active_table_checked = True
-            recovery.save(update_fields=[
-                "active_uuid_before",
-                "active_table_checked",
-                "updated_at",
-            ])
+            _save_rebuild_batch_checkpoint(
+                recovery, ["active_uuid_before", "active_table_checked"],
+                snapshot_batch_id, recovery.status,
+            )
         elif (
             active_uuid != recovery.active_uuid_before
             and not (
@@ -2237,7 +2424,9 @@ def _rebuild_cdc_table(self, source_table_pk, rebuild_pk=None, *, expected_sourc
                     raise RuntimeError(
                         "ClickHouse did not expose a UUID for the CDC staging table."
                     )
-                recovery.save(update_fields=["staging_uuid", "updated_at"])
+                _save_rebuild_batch_checkpoint(
+                    recovery, ["staging_uuid"], snapshot_batch_id, recovery.status,
+                )
 
             if recovery.status == CdcTableRebuild.Status.SNAPSHOTTING:
                 _ensure_connector_config(
@@ -2253,14 +2442,21 @@ def _rebuild_cdc_table(self, source_table_pk, rebuild_pk=None, *, expected_sourc
                 table,
                 ch_client,
                 batch_size=getattr(settings, "DEFAULT_ETL_BATCH_SIZE", 10000),
+                validate_topic_history=True,
+                snapshot_batch_id=snapshot_batch_id,
             )
+            _release_cdc_rebuild_snapshot_batch(recovery.pk, snapshot_batch_id)
+            snapshot_batch_id = None
             recovery.refresh_from_db()
             if (
                 recovery.status == CdcTableRebuild.Status.SNAPSHOTTING
                 or not drained
             ):
+                continuation_args = [source_table_pk, recovery.pk]
+                if source_rebaseline_pk is not None:
+                    continuation_args.append(source_rebaseline_pk)
                 rebuild_cdc_table_task.apply_async(
-                    args=[source_table_pk, recovery.pk],
+                    args=continuation_args,
                     countdown=5,
                     queue="queue_cdc",
                 )
@@ -2268,12 +2464,18 @@ def _rebuild_cdc_table(self, source_table_pk, rebuild_pk=None, *, expected_sourc
                     f"CDC rebuild {recovery.pk} is snapshotting "
                     f"{table.schema_name}.{table.table_name}."
                 )
+        else:
+            _release_cdc_rebuild_snapshot_batch(recovery.pk, snapshot_batch_id)
+            snapshot_batch_id = None
 
         lock_key = f"reporthub:cdc-ingestion:{profile.pk}"
         lock_token = uuid4().hex
         if not _acquire_cdc_ingestion_lock(lock_key, lock_token):
+            continuation_args = [source_table_pk, recovery.pk]
+            if source_rebaseline_pk is not None:
+                continuation_args.append(source_rebaseline_pk)
             rebuild_cdc_table_task.apply_async(
-                args=[source_table_pk, recovery.pk],
+                args=continuation_args,
                 countdown=10,
                 queue="queue_cdc",
             )
@@ -2290,10 +2492,46 @@ def _rebuild_cdc_table(self, source_table_pk, rebuild_pk=None, *, expected_sourc
                     "mode or active state changed while waiting for the "
                     "ingestion lock."
                 )
+            if source_rebaseline_pk is not None and not (
+                CdcSourceRebaseline.objects.filter(
+                    pk=source_rebaseline_pk,
+                    source_id=profile.pk,
+                    status=CdcSourceRebaseline.Status.RUNNING,
+                ).exists()
+            ):
+                raise RuntimeError(
+                    "The source-wide CDC rebaseline is no longer running; "
+                    "table cutover is blocked."
+                )
+            recovery.refresh_from_db()
+            if recovery.status == CdcTableRebuild.Status.SUCCEEDED:
+                return f"CDC rebuild {recovery.pk} already succeeded."
+            if recovery.status != CdcTableRebuild.Status.CUTOVER_PENDING:
+                raise RuntimeError(
+                    "The CDC rebuild state changed while waiting for the "
+                    "ingestion lock."
+                )
+            if recovery.cutover_command_inflight:
+                raise _CdcRebuildOperationInFlight(
+                    f"CDC rebuild {recovery.pk} has an unresolved ClickHouse "
+                    f"cutover command ({recovery.cutover_command_id}); "
+                    "automatic retry is blocked."
+                )
+            if recovery.snapshot_batch_inflight:
+                raise _CdcRebuildOperationInFlight(
+                    f"CDC rebuild {recovery.pk} has an unresolved snapshot batch "
+                    f"({recovery.snapshot_batch_id}); cutover is blocked."
+                )
             active_uuid = _clickhouse_table_uuid(ch_client, active_table_name)
             staging_uuid = _clickhouse_table_uuid(
                 ch_client, recovery.staging_table
             )
+            if active_uuid == recovery.staging_uuid:
+                raise RuntimeError(
+                    "The active ClickHouse table already has the rebuild staging "
+                    "UUID, but this task does not own a completed cutover command. "
+                    "Manual reconciliation is required."
+                )
             if active_uuid != recovery.staging_uuid:
                 if staging_uuid != recovery.staging_uuid:
                     raise RuntimeError(
@@ -2302,41 +2540,103 @@ def _rebuild_cdc_table(self, source_table_pk, rebuild_pk=None, *, expected_sourc
                     )
                 if active_uuid == recovery.active_uuid_before:
                     if active_uuid:
-                        ch_client.command(
+                        command = (
                             f"EXCHANGE TABLES "
                             f"{quote_clickhouse_identifier(active_table_name)} "
                             f"AND "
                             f"{quote_clickhouse_identifier(recovery.staging_table)}"
                         )
                     else:
-                        ch_client.command(
+                        command = (
                             f"RENAME TABLE "
                             f"{quote_clickhouse_identifier(recovery.staging_table)} "
                             f"TO {quote_clickhouse_identifier(active_table_name)}"
                         )
+                    cutover_command_id = uuid4().hex
+                    with transaction.atomic():
+                        locked_recovery = CdcTableRebuild.objects.select_for_update().get(
+                            pk=recovery.pk
+                        )
+                        if locked_recovery.status != CdcTableRebuild.Status.CUTOVER_PENDING:
+                            raise RuntimeError(
+                                "The CDC rebuild state changed before ClickHouse cutover."
+                            )
+                        if locked_recovery.cutover_command_inflight:
+                            raise _CdcRebuildOperationInFlight(
+                                "A prior ClickHouse cutover command has an unresolved outcome; "
+                                "automatic retry is blocked."
+                            )
+                        if locked_recovery.snapshot_batch_inflight:
+                            raise _CdcRebuildOperationInFlight(
+                                "A CDC rebuild snapshot batch is unresolved; "
+                                "ClickHouse cutover is blocked."
+                            )
+                        locked_recovery.cutover_command_inflight = True
+                        locked_recovery.cutover_command_id = cutover_command_id
+                        locked_recovery.cutover_command_started_at = timezone.now()
+                        locked_recovery.save(update_fields=[
+                            "cutover_command_inflight",
+                            "cutover_command_id",
+                            "cutover_command_started_at",
+                            "updated_at",
+                        ])
+                    recovery.refresh_from_db()
+                    ch_client.command(command, settings={"query_id": cutover_command_id})
                 else:
                     raise RuntimeError(
                         "The active ClickHouse table changed during CDC rebuild; "
                         "cutover was not attempted."
                     )
 
-            table.cdc_connector_name = recovery.connector_name
-            table.cdc_topic_prefix = recovery.topic_prefix
-            table.cdc_managed = True
-            table.clickhouse_uses_replacing_merge_tree = True
-            table.save(update_fields=[
-                "cdc_connector_name",
-                "cdc_topic_prefix",
-                "cdc_managed",
-                "clickhouse_uses_replacing_merge_tree",
-            ])
-            recovery.status = CdcTableRebuild.Status.SUCCEEDED
-            recovery.last_error = ""
-            recovery.save(update_fields=[
-                "status",
-                "last_error",
-                "updated_at",
-            ])
+            with transaction.atomic():
+                locked_table = SourceTable.objects.select_for_update().get(pk=table.pk)
+                locked_recovery = CdcTableRebuild.objects.select_for_update().get(
+                    pk=recovery.pk
+                )
+                if locked_recovery.snapshot_batch_inflight:
+                    raise RuntimeError(
+                        "A CDC rebuild snapshot batch became active before "
+                        "metadata publication."
+                    )
+                if (
+                    not cutover_command_id
+                    or not locked_recovery.cutover_command_inflight
+                    or locked_recovery.cutover_command_id != cutover_command_id
+                ):
+                    raise RuntimeError(
+                        "This task does not own the active ClickHouse cutover "
+                        "command and cannot publish rebuild metadata."
+                    )
+                locked_table.cdc_connector_name = recovery.connector_name
+                locked_table.cdc_topic_prefix = recovery.topic_prefix
+                locked_table.cdc_managed = True
+                locked_table.clickhouse_uses_replacing_merge_tree = True
+                locked_table.save(update_fields=[
+                    "cdc_connector_name",
+                    "cdc_topic_prefix",
+                    "cdc_managed",
+                    "clickhouse_uses_replacing_merge_tree",
+                ])
+                locked_recovery.status = CdcTableRebuild.Status.SUCCEEDED
+                locked_recovery.cutover_command_inflight = False
+                locked_recovery.last_error = ""
+                locked_recovery.save(update_fields=[
+                    "status",
+                    "cutover_command_inflight",
+                    "last_error",
+                    "updated_at",
+                ])
+                table.cdc_connector_name = locked_table.cdc_connector_name
+                table.cdc_topic_prefix = locked_table.cdc_topic_prefix
+                table.cdc_managed = locked_table.cdc_managed
+                table.clickhouse_uses_replacing_merge_tree = (
+                    locked_table.clickhouse_uses_replacing_merge_tree
+                )
+                recovery.status = locked_recovery.status
+                recovery.cutover_command_inflight = (
+                    locked_recovery.cutover_command_inflight
+                )
+                recovery.last_error = locked_recovery.last_error
         finally:
             if not _release_cdc_ingestion_lock(lock_key, lock_token):
                 get_etl_logger().warning(
@@ -2349,23 +2649,425 @@ def _rebuild_cdc_table(self, source_table_pk, rebuild_pk=None, *, expected_sourc
             f"CDC rebuild {recovery.pk} completed for "
             f"{table.schema_name}.{table.table_name}."
         )
+    except _CdcRebuildOperationInFlight:
+        raise
     except Exception as exc:
-        recovery.refresh_from_db()
-        if recovery.status not in {
-            CdcTableRebuild.Status.SUCCEEDED,
-            CdcTableRebuild.Status.FAILED,
-        }:
-            recovery.last_error = f"{type(exc).__name__}: {exc}"
-            if recovery.status == CdcTableRebuild.Status.SNAPSHOTTING:
-                recovery.status = CdcTableRebuild.Status.FAILED
-            recovery.save(update_fields=[
-                "status",
-                "last_error",
-                "updated_at",
-            ])
+        with transaction.atomic():
+            recovery = CdcTableRebuild.objects.select_for_update().get(pk=recovery.pk)
+            if (
+                snapshot_batch_id is not None
+                and (
+                    not recovery.snapshot_batch_inflight
+                    or recovery.snapshot_batch_id != snapshot_batch_id
+                )
+            ) or (snapshot_batch_id is None and recovery.snapshot_batch_inflight):
+                raise
+            if (
+                cutover_command_id
+                and (
+                    not recovery.cutover_command_inflight
+                    or recovery.cutover_command_id != cutover_command_id
+                )
+            ) or (not cutover_command_id and recovery.cutover_command_inflight):
+                raise
+            if recovery.status not in {
+                CdcTableRebuild.Status.SUCCEEDED,
+                CdcTableRebuild.Status.FAILED,
+            }:
+                error_detail = f"{type(exc).__name__}: {exc}"
+                if recovery.cutover_command_inflight:
+                    error_detail += (
+                        " ClickHouse cutover outcome is uncertain; automatic retry "
+                        f"is blocked by command {recovery.cutover_command_id}."
+                    )
+                if recovery.snapshot_batch_inflight:
+                    error_detail += (
+                        " Snapshot batch outcome is uncertain; automatic retry "
+                        f"is blocked by batch {recovery.snapshot_batch_id}."
+                    )
+                recovery.last_error = error_detail
+                if recovery.status == CdcTableRebuild.Status.SNAPSHOTTING:
+                    recovery.status = CdcTableRebuild.Status.FAILED
+                recovery.save(update_fields=[
+                    "status",
+                    "last_error",
+                    "updated_at",
+                ])
         raise
     finally:
         ch_client.close()
+
+
+def _queue_cdc_source_rebaseline_step(run_id, *, countdown=10):
+    task_id = str(uuid4())
+    with transaction.atomic():
+        run = CdcSourceRebaseline.objects.select_for_update().filter(
+            pk=run_id,
+            status=CdcSourceRebaseline.Status.RUNNING,
+        ).first()
+        if run is None:
+            return False
+        run.task_id = task_id
+        run.save(update_fields=["task_id", "updated_at"])
+    try:
+        rebaseline_cdc_source_task.apply_async(
+            args=[run_id],
+            task_id=task_id,
+            countdown=countdown,
+            queue="queue_cdc",
+        )
+    except Exception:
+        logger.exception("Could not queue source CDC rebaseline %s.", run_id)
+        CdcSourceRebaseline.objects.filter(
+            pk=run_id,
+            status=CdcSourceRebaseline.Status.RUNNING,
+            task_id=task_id,
+        ).update(
+            status=CdcSourceRebaseline.Status.BLOCKED,
+            last_error="Could not queue the next source-wide CDC rebaseline step.",
+            completed_at=timezone.now(),
+            updated_at=timezone.now(),
+        )
+        return False
+    return True
+
+
+def _block_cdc_source_rebaseline(run_id, task_id, message):
+    CdcSourceRebaseline.objects.filter(
+        pk=run_id,
+        task_id=task_id,
+        status__in=[
+            CdcSourceRebaseline.Status.QUEUED,
+            CdcSourceRebaseline.Status.RUNNING,
+        ],
+    ).update(
+        status=CdcSourceRebaseline.Status.BLOCKED,
+        last_error=message,
+        completed_at=timezone.now(),
+        updated_at=timezone.now(),
+    )
+
+
+@shared_task(bind=True, queue="queue_cdc")
+def rebaseline_cdc_source_task(self, run_id):
+    task_id = self.request.id or ""
+    if not getattr(settings, "CDC_EXTERNAL_OPERATION_TRACKING", False):
+        _block_cdc_source_rebaseline(
+            run_id,
+            task_id,
+            "Source-wide rebaseline requires CDC_EXTERNAL_OPERATION_TRACKING.",
+        )
+        return "Source-wide CDC rebaseline is blocked by missing external-operation tracking."
+
+    try:
+        with transaction.atomic():
+            run = CdcSourceRebaseline.objects.select_for_update().filter(
+                pk=run_id,
+            ).first()
+            if run is None or run.task_id != task_id:
+                return "Source-wide CDC rebaseline task is stale."
+            if run.status not in {
+                CdcSourceRebaseline.Status.QUEUED,
+                CdcSourceRebaseline.Status.RUNNING,
+            }:
+                return f"Source-wide CDC rebaseline is {run.status.lower()}."
+
+            try:
+                cdc_rebaseline_gate.require_deployment_fence()
+            except cdc_rebaseline_gate.CdcSourceRebaselineDeploymentFenceUnavailable as error:
+                run.status = CdcSourceRebaseline.Status.BLOCKED
+                run.last_error = str(error)
+                run.completed_at = timezone.now()
+                run.save(update_fields=[
+                    "status", "last_error", "completed_at", "updated_at",
+                ])
+                return run.last_error
+
+            source = SourceProfile.objects.select_for_update().get(pk=run.source_id)
+            if (
+                source.ingestion_mode != IngestionMode.CDC
+                or not source.is_active
+                or source.db_type == DbChoice.MONGODB
+            ):
+                run.status = CdcSourceRebaseline.Status.BLOCKED
+                run.last_error = (
+                    "The source must remain active relational CDC while rebaseline runs."
+                )
+                run.completed_at = timezone.now()
+                run.save(update_fields=[
+                    "status", "last_error", "completed_at", "updated_at",
+                ])
+                return run.last_error
+
+            if source.cdc_to_batch_transitions.filter(
+                status__in=[
+                    CdcToBatchTransition.Status.PREPARING,
+                    CdcToBatchTransition.Status.CUTOVER_PENDING,
+                ],
+            ).exists():
+                run.status = CdcSourceRebaseline.Status.BLOCKED
+                run.last_error = "A CDC-to-batch transition is active for this source."
+                run.completed_at = timezone.now()
+                run.save(update_fields=[
+                    "status", "last_error", "completed_at", "updated_at",
+                ])
+                return run.last_error
+
+            if run.status == CdcSourceRebaseline.Status.QUEUED:
+                run.status = CdcSourceRebaseline.Status.RUNNING
+                run.started_at = timezone.now()
+            if not run.table_ids:
+                run.table_ids = list(
+                    SourceTable.objects.filter(
+                        source_id=source.pk,
+                        cdc_managed=True,
+                    ).exclude(
+                        primary_key_fields=[],
+                    ).order_by("schema_name", "table_name", "pk").values_list(
+                        "pk", flat=True,
+                    )
+                )
+            run.save(update_fields=[
+                "status", "started_at", "table_ids", "updated_at",
+            ])
+            needs_ingestion_barrier = not run.legacy_ingestion_drained
+            source_id = source.pk
+
+        if needs_ingestion_barrier:
+            lock_key = f"reporthub:cdc-ingestion:{source_id}"
+            lock_token = uuid4().hex
+            try:
+                acquired = _acquire_cdc_ingestion_lock(lock_key, lock_token)
+            except Exception:
+                logger.exception(
+                    "Could not acquire the CDC ingestion barrier for source %s.",
+                    source_id,
+                )
+                _block_cdc_source_rebaseline(
+                    run_id,
+                    task_id,
+                    "Could not verify that legacy CDC ingestion has drained.",
+                )
+                return "Source-wide CDC rebaseline is blocked by the ingestion barrier."
+            if not acquired:
+                _queue_cdc_source_rebaseline_step(run_id, countdown=10)
+                return "Waiting for legacy CDC ingestion to drain."
+
+            try:
+                external_operations_exist = CdcSourceExternalOperation.objects.filter(
+                    source_id=source_id,
+                ).exists()
+                if not external_operations_exist:
+                    with transaction.atomic():
+                        run = CdcSourceRebaseline.objects.select_for_update().get(
+                            pk=run_id,
+                        )
+                        if (
+                            run.status == CdcSourceRebaseline.Status.RUNNING
+                            and run.task_id == task_id
+                        ):
+                            run.legacy_ingestion_drained = True
+                            run.save(update_fields=[
+                                "legacy_ingestion_drained",
+                                "updated_at",
+                            ])
+            finally:
+                if not _release_cdc_ingestion_lock(lock_key, lock_token):
+                    _block_cdc_source_rebaseline(
+                        run_id,
+                        task_id,
+                        "The legacy CDC ingestion barrier was not released safely.",
+                    )
+                    return "Source-wide CDC rebaseline is blocked by the ingestion barrier."
+
+            if external_operations_exist:
+                _queue_cdc_source_rebaseline_step(run_id, countdown=10)
+                return "Waiting for existing CDC external operations to finish."
+
+        child_to_queue = None
+        should_poll = False
+        with transaction.atomic():
+            run = CdcSourceRebaseline.objects.select_for_update().filter(
+                pk=run_id,
+                status=CdcSourceRebaseline.Status.RUNNING,
+                task_id=task_id,
+            ).first()
+            if run is None:
+                return "Source-wide CDC rebaseline task is stale."
+
+            current = None
+            if run.current_rebuild_id:
+                current = CdcTableRebuild.objects.select_for_update().get(
+                    pk=run.current_rebuild_id,
+                )
+                if current.status == CdcTableRebuild.Status.SUCCEEDED:
+                    if CdcSourceExternalOperation.objects.filter(
+                        source_id=source_id,
+                        kind=CdcSourceExternalOperation.Kind.REBUILD,
+                    ).exists():
+                        should_poll = True
+                    else:
+                        run.next_table_index += 1
+                        run.current_rebuild = None
+                elif current.status == CdcTableRebuild.Status.FAILED:
+                    run.status = CdcSourceRebaseline.Status.BLOCKED
+                    run.last_error = (
+                        current.last_error
+                        or f"CDC rebuild {current.pk} failed."
+                    )
+                    run.completed_at = timezone.now()
+                elif current.last_error:
+                    run.status = CdcSourceRebaseline.Status.BLOCKED
+                    run.last_error = current.last_error
+                    run.completed_at = timezone.now()
+                else:
+                    should_poll = True
+
+            if (
+                run.status == CdcSourceRebaseline.Status.RUNNING
+                and current
+                and current.status in {
+                    CdcTableRebuild.Status.SNAPSHOTTING,
+                    CdcTableRebuild.Status.CUTOVER_PENDING,
+                }
+                and not current.snapshot_batch_inflight
+                and not current.cutover_command_inflight
+                and not CdcSourceExternalOperation.objects.filter(
+                    source_id=source_id,
+                    kind=CdcSourceExternalOperation.Kind.REBUILD,
+                ).exists()
+            ):
+                child_to_queue = (
+                    current.source_table_id,
+                    current.pk,
+                )
+                should_poll = True
+
+            if run.status == CdcSourceRebaseline.Status.RUNNING and not should_poll:
+                if run.next_table_index >= len(run.table_ids):
+                    run.status = CdcSourceRebaseline.Status.SUCCEEDED
+                    run.completed_at = timezone.now()
+                    run.last_error = ""
+                elif run.current_rebuild is None:
+                    table_id = run.table_ids[run.next_table_index]
+                    table = SourceTable.objects.filter(
+                        pk=table_id,
+                        source_id=source_id,
+                        cdc_managed=True,
+                    ).exclude(primary_key_fields=[]).first()
+                    if table is None:
+                        run.status = CdcSourceRebaseline.Status.BLOCKED
+                        run.last_error = (
+                            "A planned CDC-managed keyed table is no longer eligible."
+                        )
+                        run.completed_at = timezone.now()
+                    elif CdcTableRebuild.objects.filter(
+                        source_table=table,
+                        status__in=[
+                            CdcTableRebuild.Status.SNAPSHOTTING,
+                            CdcTableRebuild.Status.CUTOVER_PENDING,
+                        ],
+                    ).exists():
+                        run.status = CdcSourceRebaseline.Status.BLOCKED
+                        run.last_error = (
+                            f"CDC table {table.schema_name}.{table.table_name} "
+                            "already has an active rebuild."
+                        )
+                        run.completed_at = timezone.now()
+                    else:
+                        rebuild = create_cdc_table_rebuild_record(table)
+                        run.current_rebuild = rebuild
+                        child_to_queue = (table.pk, rebuild.pk)
+                        should_poll = True
+
+            if run.status == CdcSourceRebaseline.Status.RUNNING and should_poll:
+                next_task_id = str(uuid4())
+                run.task_id = next_task_id
+            else:
+                next_task_id = ""
+            run.save(update_fields=[
+                "status",
+                "next_table_index",
+                "current_rebuild",
+                "task_id",
+                "last_error",
+                "started_at",
+                "completed_at",
+                "updated_at",
+            ])
+
+        if child_to_queue:
+            try:
+                rebuild_cdc_table_task.apply_async(
+                    args=[child_to_queue[0], child_to_queue[1], run_id],
+                    queue="queue_cdc",
+                )
+            except Exception:
+                logger.exception(
+                    "Could not queue CDC rebuild %s for rebaseline %s.",
+                    child_to_queue[1],
+                    run_id,
+                )
+                CdcSourceRebaseline.objects.filter(
+                    pk=run_id,
+                    task_id=next_task_id,
+                    status=CdcSourceRebaseline.Status.RUNNING,
+                ).update(
+                    status=CdcSourceRebaseline.Status.BLOCKED,
+                    last_error=(
+                        "CDC table rebuild task delivery is uncertain; review "
+                        "worker and broker state before recovery."
+                    ),
+                    completed_at=timezone.now(),
+                    updated_at=timezone.now(),
+                )
+                return "Source-wide CDC rebaseline is blocked after uncertain table task delivery."
+
+        if next_task_id:
+            try:
+                rebaseline_cdc_source_task.apply_async(
+                    args=[run_id],
+                    task_id=next_task_id,
+                    countdown=10,
+                    queue="queue_cdc",
+                )
+            except Exception:
+                logger.exception("Could not queue source CDC rebaseline %s.", run_id)
+                CdcSourceRebaseline.objects.filter(
+                    pk=run_id,
+                    status=CdcSourceRebaseline.Status.RUNNING,
+                    task_id=next_task_id,
+                ).update(
+                    status=CdcSourceRebaseline.Status.BLOCKED,
+                    last_error="Could not queue the next source-wide CDC rebaseline step.",
+                    completed_at=timezone.now(),
+                    updated_at=timezone.now(),
+                )
+                return "Source-wide CDC rebaseline is blocked after a queue failure."
+
+        final_status = CdcSourceRebaseline.objects.values_list(
+            "status", flat=True,
+        ).get(pk=run_id)
+        return f"Source-wide CDC rebaseline {final_status.lower()}."
+    except Exception as error:
+        logger.exception("Source-wide CDC rebaseline %s failed.", run_id)
+        CdcSourceRebaseline.objects.filter(
+            pk=run_id,
+            task_id=task_id,
+            status__in=[
+                CdcSourceRebaseline.Status.QUEUED,
+                CdcSourceRebaseline.Status.RUNNING,
+            ],
+        ).update(
+            status=CdcSourceRebaseline.Status.BLOCKED,
+            last_error=(
+                f"{type(error).__name__}: source-wide rebaseline task failed; "
+                "see queue_cdc worker logs."
+            ),
+            completed_at=timezone.now(),
+            updated_at=timezone.now(),
+        )
+        raise
 
 
 @shared_task(bind=True, queue='queue_periodic')

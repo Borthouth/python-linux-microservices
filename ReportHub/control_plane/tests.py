@@ -25,6 +25,7 @@ import paramiko
 from control_plane.models import (
     CdcExecutionFailure,
     CdcSourceExternalOperation,
+    CdcSourceRebaseline,
     CdcTableRebuild,
     CdcToBatchTableCheckpoint,
     CdcToBatchTransition,
@@ -1711,6 +1712,371 @@ class CdcRebuildStartViewTests(TestCase):
         self.assertEqual(self.client.get(self.url).status_code, 404)
 
 
+@override_settings(CACHES={
+    "default": {"BACKEND": "django.core.cache.backends.locmem.LocMemCache"}
+})
+@override_settings(CDC_EXTERNAL_OPERATION_TRACKING=True)
+class CdcSourceRebaselineViewTests(TestCase):
+    def setUp(self):
+        fence = patch("etl.cdc_rebaseline_gate.require_deployment_fence")
+        fence.start()
+        self.addCleanup(fence.stop)
+        self.admin = get_user_model().objects.create_user(
+            username="cdc-source-rebaseline-admin",
+        )
+        self.source = SourceProfile.objects.create(
+            name="Source-wide rebaseline source",
+            db_type=DbChoice.POSTGRESQL,
+            host="localhost",
+            port=5432,
+            database_name="test_db",
+            username="test_user",
+            ingestion_mode=IngestionMode.CDC,
+        )
+        grant_test_access(
+            self.admin,
+            sources=[self.source],
+            codes=["view_cdc", "run_cdc_rebuild"],
+        )
+        self.table = SourceTable.objects.create(
+            source=self.source,
+            schema_name="public",
+            table_name="events",
+            primary_key_fields=["id"],
+            cdc_managed=True,
+        )
+        self.client.force_login(self.admin)
+        self.url = reverse(
+            "control_plane:cdc_rebuild_source_rebaseline",
+            args=[self.source.pk],
+        )
+        self.tables_url = reverse(
+            "control_plane:cdc_rebuild_source_tables",
+            args=[self.source.pk],
+        )
+
+    def test_source_admin_confirms_and_queues_named_task_on_cdc_queue(self):
+        keyless_table = SourceTable.objects.create(
+            source=self.source,
+            schema_name="public",
+            table_name="keyless_events",
+            primary_key_fields=[],
+            cdc_managed=True,
+        )
+        source_tables = self.client.get(self.tables_url)
+        self.assertContains(source_tables, self.url)
+
+        page = self.client.get(self.url)
+
+        self.assertEqual(page.status_code, 200)
+        self.assertContains(page, "Confirm source-wide CDC rebaseline")
+        self.assertContains(page, 'name="csrfmiddlewaretoken"')
+
+        with patch("control_plane.views.cdc_rebuilds.current_app.send_task") as send_task:
+            with self.captureOnCommitCallbacks(execute=True):
+                response = self.client.post(
+                    self.url,
+                    {"confirm": "yes", "workers_drained": "yes"},
+                )
+                run = CdcSourceRebaseline.objects.get(source=self.source)
+
+        self.assertRedirects(response, self.tables_url)
+        send_task.assert_called_once_with(
+            "etl.tasks.rebaseline_cdc_source_task",
+            args=[run.pk],
+            task_id=str(run.task_id),
+            queue="queue_cdc",
+        )
+        self.assertEqual(run.status, CdcSourceRebaseline.Status.QUEUED)
+        self.assertEqual(run.table_ids, [self.table.pk])
+        self.assertNotIn(keyless_table.pk, run.table_ids)
+        self.assertTrue(run.task_id)
+
+    def test_confirmation_requires_post_and_csrf(self):
+        csrf_client = Client(enforce_csrf_checks=True)
+        csrf_client.force_login(self.admin)
+        with patch("control_plane.views.cdc_rebuilds.current_app.send_task") as send_task:
+            rejected = csrf_client.post(self.url, {"confirm": "yes"})
+            self.assertEqual(rejected.status_code, 403)
+            send_task.assert_not_called()
+
+            page = csrf_client.get(self.url)
+            csrf_token = page.cookies["csrftoken"].value
+            with self.captureOnCommitCallbacks(execute=True):
+                response = csrf_client.post(
+                    self.url,
+                    {
+                        "confirm": "yes",
+                        "workers_drained": "yes",
+                        "csrfmiddlewaretoken": csrf_token,
+                    },
+                )
+
+        self.assertRedirects(response, self.tables_url)
+        send_task.assert_called_once()
+
+    def test_viewer_and_unassigned_source_admin_are_denied(self):
+        viewer = get_user_model().objects.create_user(username="cdc-rebaseline-viewer")
+        grant_test_access(
+            viewer,
+            sources=[self.source],
+            codes=["view_cdc", "run_cdc_rebuild"],
+            role=Role.VIEWER,
+        )
+        unassigned = get_user_model().objects.create_user(
+            username="cdc-rebaseline-unassigned",
+        )
+        grant_test_access(
+            unassigned,
+            codes=["view_cdc", "run_cdc_rebuild"],
+        )
+
+        with patch("control_plane.views.cdc_rebuilds.current_app.send_task") as send_task:
+            for user in (viewer, unassigned):
+                with self.subTest(user=user.username):
+                    self.client.force_login(user)
+                    self.assertEqual(self.client.get(self.url).status_code, 404)
+                    self.assertEqual(
+                        self.client.post(self.url, {"confirm": "yes"}).status_code,
+                        404,
+                    )
+
+        send_task.assert_not_called()
+
+    def test_ineligible_source_is_rejected(self):
+        self.source.ingestion_mode = IngestionMode.BATCH
+        self.source.save(update_fields=["ingestion_mode"])
+
+        with patch("control_plane.views.cdc_rebuilds.current_app.send_task") as send_task:
+            response = self.client.get(self.url, follow=True)
+
+        self.assertContains(response, "requires a source in CDC mode")
+        send_task.assert_not_called()
+
+    @override_settings(CDC_EXTERNAL_OPERATION_TRACKING=False)
+    def test_external_operation_tracking_is_required(self):
+        with patch("control_plane.views.cdc_rebuilds.current_app.send_task") as send_task:
+            response = self.client.get(self.url, follow=True)
+
+        self.assertContains(response, "Enable CDC external-operation tracking")
+        send_task.assert_not_called()
+
+    def test_active_or_uncertain_external_operation_is_rejected(self):
+        CdcSourceExternalOperation.objects.create(
+            source=self.source,
+            kind=CdcSourceExternalOperation.Kind.INGESTION,
+            task_id="in-flight-cdc-ingestion",
+        )
+
+        with patch("control_plane.views.cdc_rebuilds.current_app.send_task") as send_task:
+            response = self.client.get(self.url, follow=True)
+
+        self.assertContains(response, "CDC external work is active or has an uncertain outcome")
+        send_task.assert_not_called()
+
+    def test_post_requires_confirmation(self):
+        with patch("control_plane.views.cdc_rebuilds.current_app.send_task") as send_task:
+            response = self.client.post(self.url, follow=True)
+
+        self.assertContains(response, "Confirm the source-wide CDC rebaseline")
+        send_task.assert_not_called()
+
+    def test_worker_drain_acknowledgement_is_required(self):
+        with patch("control_plane.views.cdc_rebuilds.current_app.send_task") as send_task:
+            response = self.client.post(self.url, {"confirm": "yes"}, follow=True)
+
+        self.assertContains(response, "worker-drain and maintenance-window prerequisites")
+        self.assertFalse(CdcSourceRebaseline.objects.filter(source=self.source).exists())
+        send_task.assert_not_called()
+
+    def test_active_rebuild_is_rejected(self):
+        CdcTableRebuild.objects.create(
+            source_table=self.table,
+            connector_name="source-rebaseline-active",
+            topic_prefix="source-rebaseline-active",
+            notification_topic="source-rebaseline-active.notifications",
+            consumer_group="source-rebaseline-active-group",
+            staging_table="source_events_source_rebaseline_active",
+            status=CdcTableRebuild.Status.SNAPSHOTTING,
+        )
+
+        with patch("control_plane.views.cdc_rebuilds.current_app.send_task") as send_task:
+            response = self.client.post(
+                self.url,
+                {"confirm": "yes", "workers_drained": "yes"},
+                follow=True,
+            )
+
+        self.assertContains(response, "CDC table rebuild is already in progress or pending cutover")
+        send_task.assert_not_called()
+
+    def test_active_transition_is_rejected(self):
+        CdcToBatchTransition.objects.create(source=self.source)
+
+        with patch("control_plane.views.cdc_rebuilds.current_app.send_task") as send_task:
+            response = self.client.post(
+                self.url,
+                {"confirm": "yes", "workers_drained": "yes"},
+                follow=True,
+            )
+
+        self.assertContains(response, "A CDC-to-batch transition is active")
+        send_task.assert_not_called()
+
+    def test_queue_error_is_reported_and_returns_to_source_tables(self):
+        with patch(
+            "control_plane.views.cdc_rebuilds.current_app.send_task",
+            side_effect=RuntimeError("broker unavailable"),
+        ), self.captureOnCommitCallbacks(execute=True):
+            response = self.client.post(
+                self.url,
+                {"confirm": "yes", "workers_drained": "yes"},
+            )
+
+        self.assertRedirects(response, self.tables_url)
+        run = CdcSourceRebaseline.objects.get(source=self.source)
+        self.assertEqual(run.status, CdcSourceRebaseline.Status.BLOCKED)
+        self.assertEqual(
+            run.last_error,
+            "The source-wide CDC rebaseline task's delivery is uncertain; "
+            "review worker and broker state before recovery.",
+        )
+        self.assertIsNotNone(run.completed_at)
+
+    def test_existing_active_source_rebaseline_is_rejected(self):
+        CdcSourceRebaseline.objects.create(
+            source=self.source,
+            status=CdcSourceRebaseline.Status.QUEUED,
+            table_ids=[self.table.pk],
+        )
+
+        with patch("control_plane.views.cdc_rebuilds.current_app.send_task") as send_task:
+            response = self.client.post(
+                self.url,
+                {"confirm": "yes", "workers_drained": "yes"},
+                follow=True,
+            )
+
+        self.assertContains(response, "already queued or active")
+        self.assertEqual(CdcSourceRebaseline.objects.filter(source=self.source).count(), 1)
+        send_task.assert_not_called()
+
+    def test_active_rebaseline_exposes_recorded_continuation_without_recovery_action(self):
+        run = CdcSourceRebaseline.objects.create(
+            source=self.source, status=CdcSourceRebaseline.Status.QUEUED,
+            table_ids=[self.table.pk], task_id="recorded-continuation-id",
+        )
+        for status in (CdcSourceRebaseline.Status.QUEUED, CdcSourceRebaseline.Status.RUNNING):
+            with self.subTest(status=status):
+                run.status = status
+                run.save(update_fields=["status"])
+                original_update = run.updated_at
+                with patch("control_plane.views.cdc_rebuilds.current_app.send_task") as send_task:
+                    page = self.client.get(self.tables_url)
+                self.assertContains(page, "recorded-continuation-id")
+                self.assertContains(page, "not a heartbeat")
+                self.assertContains(page, "does not prove that the task was delivered")
+                self.assertContains(page, "Do not retry or clear markers based on age")
+                self.assertNotContains(page, f'href="{self.url}"')
+                send_task.assert_not_called()
+                run.refresh_from_db()
+                self.assertEqual(run.status, status)
+                self.assertEqual(run.updated_at, original_update)
+
+    def test_active_rebaseline_with_missing_task_id_shows_uncertainty(self):
+        CdcSourceRebaseline.objects.create(
+            source=self.source, status=CdcSourceRebaseline.Status.RUNNING,
+            table_ids=[self.table.pk], task_id="",
+        )
+
+        page = self.client.get(self.tables_url)
+
+        self.assertContains(page, "No coordinator task ID is recorded")
+        self.assertContains(page, "not proof that work has stopped")
+
+    def test_blocked_run_is_visible_and_cannot_be_replaced(self):
+        CdcSourceRebaseline.objects.create(
+            source=self.source,
+            status=CdcSourceRebaseline.Status.BLOCKED,
+            table_ids=[self.table.pk],
+            last_error="Could not safely release the legacy ingestion barrier.",
+        )
+
+        page = self.client.get(self.tables_url)
+
+        self.assertContains(page, "Latest source-wide rebaseline:")
+        self.assertContains(page, "Blocked")
+        self.assertContains(page, "Could not safely release the legacy ingestion barrier.")
+        self.assertContains(page, "Automatic retry is not available")
+        self.assertNotContains(page, f'href="{self.url}"')
+        with patch("control_plane.views.cdc_rebuilds.current_app.send_task") as send_task:
+            response = self.client.post(
+                self.url,
+                {"confirm": "yes", "workers_drained": "yes"},
+                follow=True,
+            )
+        self.assertContains(response, "already queued or active")
+        self.assertEqual(CdcSourceRebaseline.objects.filter(source=self.source).count(), 1)
+        send_task.assert_not_called()
+
+    def test_blocked_run_with_unresolved_cutover_marker_blocks_a_new_run(self):
+        child = CdcTableRebuild.objects.create(
+            source_table=self.table,
+            connector_name="blocked-source-rebaseline",
+            topic_prefix="blocked-source-rebaseline",
+            notification_topic="blocked-source-rebaseline.notifications",
+            consumer_group="blocked-source-rebaseline-group",
+            staging_table="source_events_blocked_source_rebaseline",
+            status=CdcTableRebuild.Status.CUTOVER_PENDING,
+            cutover_command_inflight=True,
+            cutover_command_id="unresolved-cutover-query",
+        )
+        CdcSourceRebaseline.objects.create(
+            source=self.source,
+            status=CdcSourceRebaseline.Status.BLOCKED,
+            table_ids=[self.table.pk],
+            current_rebuild=child,
+            last_error="An unresolved ClickHouse cutover command blocked the run.",
+        )
+
+        page = self.client.get(self.tables_url)
+
+        self.assertNotContains(page, f'href="{self.url}"')
+
+
+@override_settings(CDC_EXTERNAL_OPERATION_TRACKING=True)
+class CdcSourceRebaselineDeploymentGateViewTests(TestCase):
+    def test_source_admin_cannot_start_without_deployment_fence(self):
+        user = get_user_model().objects.create_user(username="rebaseline-gate-admin")
+        source = SourceProfile.objects.create(
+            name="Rebaseline gated source", db_type=DbChoice.POSTGRESQL,
+            host="localhost", port=5432, database_name="test_db",
+            username="test_user", ingestion_mode=IngestionMode.CDC,
+        )
+        SourceTable.objects.create(
+            source=source, schema_name="public", table_name="events",
+            primary_key_fields=["id"], cdc_managed=True,
+        )
+        grant_test_access(user, sources=[source], codes=["view_cdc", "run_cdc_rebuild"])
+        self.client.force_login(user)
+        url = reverse("control_plane:cdc_rebuild_source_rebaseline", args=[source.pk])
+        tables_url = reverse("control_plane:cdc_rebuild_source_tables", args=[source.pk])
+
+        with patch("control_plane.views.cdc_rebuilds.current_app.send_task") as send_task:
+            for tracking in (True, False):
+                with self.subTest(tracking=tracking), self.settings(CDC_EXTERNAL_OPERATION_TRACKING=tracking):
+                    page = self.client.get(tables_url)
+                    self.assertNotContains(page, f'href="{url}"')
+                    self.assertContains(page, "deployment fencing")
+                    self.assertContains(self.client.get(url, follow=True), "deployment fencing")
+                    response = self.client.post(
+                        url, {"confirm": "yes", "workers_drained": "yes"}, follow=True,
+                    )
+                    self.assertContains(response, "deployment fencing")
+        self.assertFalse(CdcSourceRebaseline.objects.filter(source=source).exists())
+        send_task.assert_not_called()
+
+
 class CdcRebuildMonitorTests(TestCase):
     def setUp(self):
         self.source = SourceProfile.objects.create(
@@ -1763,6 +2129,37 @@ class CdcRebuildMonitorTests(TestCase):
         self.assertContains(response, str(self.rebuild.generation))
         self.assertContains(response, "CDC Table Rebuilds")
         self.assertContains(response, self.url)
+
+    def test_unresolved_operations_are_visible_and_cannot_be_resumed(self):
+        admin = get_user_model().objects.create_user(
+            username="rebuild-unresolved-admin", is_staff=True
+        )
+        self.login_admin(admin)
+        resume_url = reverse("control_plane:cdc_rebuild_resume", args=[self.rebuild.pk])
+        for marker, identifier, expected in (
+            ("snapshot_batch_inflight", "snapshot_batch_id", "cdc_rebuild_batch_snapshot-123"),
+            ("cutover_command_inflight", "cutover_command_id", "cutover-123"),
+        ):
+            with self.subTest(marker=marker):
+                self.rebuild.snapshot_batch_inflight = marker == "snapshot_batch_inflight"
+                self.rebuild.cutover_command_inflight = marker == "cutover_command_inflight"
+                setattr(
+                    self.rebuild, identifier,
+                    "snapshot-123" if marker == "snapshot_batch_inflight" else "cutover-123",
+                )
+                self.rebuild.last_error = ""
+                self.rebuild.save()
+
+                page = self.client.get(self.url)
+                self.assertContains(page, expected)
+                self.assertContains(page, "Do not clear its marker or retry")
+                self.assertNotContains(page, "Resume cutover")
+                with patch("control_plane.views.cdc_rebuilds.rebuild_cdc_table_task.apply_async") as enqueue:
+                    response = self.client.post(
+                        resume_url, {"return_to": "history"}, follow=True,
+                    )
+                self.assertContains(response, "unresolved snapshot batch or cutover command")
+                enqueue.assert_not_called()
 
     def test_status_filter_combines_with_search_and_can_be_cleared(self):
         admin = get_user_model().objects.create_user(

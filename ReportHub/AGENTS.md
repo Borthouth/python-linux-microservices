@@ -34,12 +34,21 @@ The polyglot databases in `tests/docker-compose.test.yml` are prefilled source
 fixtures for ingestion and reporting. Their volumes persist until reset. They
 are not warehouse databases or a substitute for PostgreSQL or ClickHouse.
 
+The local BACS MySQL test dump is stored outside the repository at
+`/home/borthouth/.local/share/reporthub/bacs-imports/bacsactive.sql.gz`.
+Its checksum, private credentials and import logs are in the same directory.
+Keep them private and out of Git. The `reporthub-bacs-mysql-test` container
+uses the persistent external `reporthub_bacs_mysql_data` volume and has no
+host-published port. An initialized fixture starts with the normal test
+database script; see README for explicit, destructive reload instructions.
+
 Host/test database matrix:
 
 | Source | Host port | Container hostname |
 | --- | --- | --- |
 | PostgreSQL/Chinook | `localhost:5433` | `postgres-test:5432` |
 | MySQL/Northwind | `localhost:3307` | `mysql-test:3306` |
+| MySQL/BACS | Not published | `bacs-mysql-test:3306` |
 | SQL Server/Northwind | `localhost:1434` | `mssql-test:1433` |
 | MongoDB/app_analytics | `localhost:27018` | `mongo-test:27017` |
 | MongoDB CDC replica set | `127.0.0.1:27019` | `mongo-cdc-test:27017` |

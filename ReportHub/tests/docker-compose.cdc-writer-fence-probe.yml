@@ -1,0 +1,50 @@
+services:
+  clickhouse:
+    image: clickhouse/clickhouse-server:latest
+    environment:
+      CLICKHOUSE_USER: fence_admin
+      CLICKHOUSE_PASSWORD: ${CDC_FENCE_PROBE_PASSWORD:?Required disposable probe password}
+      CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT: "1"
+    command:
+      - --
+      - --max_server_memory_usage=536870912
+      - --background_schedule_pool_size=16
+    tmpfs:
+      - /var/lib/clickhouse
+      - /var/log/clickhouse-server
+    healthcheck:
+      test: ["CMD", "wget", "--quiet", "--spider", "http://clickhouse:8123/ping"]
+      interval: 2s
+      timeout: 5s
+      retries: 60
+
+  proxy:
+    image: ${CDC_FENCE_PROBE_APP_IMAGE:-reporthub-app:latest}
+    entrypoint: ["python", "/probe/clickhouse_fault_proxy.py"]
+    environment:
+      PYTHONDONTWRITEBYTECODE: "1"
+      CLICKHOUSE_UPSTREAM_HOST: clickhouse
+      CLICKHOUSE_UPSTREAM_PORT: "8123"
+    volumes:
+      - ./integration/clickhouse_fault_proxy.py:/probe/clickhouse_fault_proxy.py:ro
+    depends_on:
+      clickhouse:
+        condition: service_healthy
+
+  probe:
+    image: ${CDC_FENCE_PROBE_APP_IMAGE:-reporthub-app:latest}
+    entrypoint: ["python", "/probe/cdc_writer_fencing_probe.py"]
+    environment:
+      PYTHONDONTWRITEBYTECODE: "1"
+      CDC_FENCE_PROBE_PASSWORD: ${CDC_FENCE_PROBE_PASSWORD:?Required disposable probe password}
+    volumes:
+      - ./integration/cdc_writer_fencing_probe.py:/probe/cdc_writer_fencing_probe.py:ro
+    depends_on:
+      clickhouse:
+        condition: service_healthy
+      proxy:
+        condition: service_started
+
+networks:
+  default:
+    internal: true

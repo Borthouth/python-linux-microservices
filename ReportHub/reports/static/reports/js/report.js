@@ -33,7 +33,7 @@ function reportFormSync() {
                 return;
             }
             this.tableLoadMessage = 'Loading tables...';
-            fetch("/reports/ajax/load-tables/?source_id=" + sourceId)
+            return fetch("/reports/ajax/load-tables/?source_id=" + sourceId)
                 .then(res => {
                     if (!res.ok) throw new Error(`Request failed with status ${res.status}`);
                     return res.json();
@@ -61,11 +61,13 @@ function reportFormSync() {
                 })
                 .catch(err => {
                     if (String(this.selectedSource) !== String(sourceId)) return;
-                    this.availableTables = [];
-                    this.selectedTable = '';
                     this.tableLoadMessage = 'Could not load tables. Check the browser console or server logs.';
-                    this.updateTableOptions();
-                    this.triggerTableChange('');
+                    if (!preserveSelected) {
+                        this.availableTables = [];
+                        this.selectedTable = '';
+                        this.updateTableOptions();
+                        this.triggerTableChange('');
+                    }
                     console.error("Failed to load tables:", err);
                 });
         },
@@ -101,6 +103,9 @@ document.addEventListener('alpine:init', () => {
             selectedRelationships: initialConfig?.selectedRelationships || [],
             selectedColumns: initialConfig?.selectedColumns || [],
             activeTableId: '',
+            metadataLoading: false,
+            metadataError: '',
+            metadataRequest: 0,
             showTotals: initialConfig?.showTotals ?? true,
             summaryPosition: initialConfig?.summaryPosition || 'bottom',
             exportFormat: document.querySelector('#id_export_format')?.value || 'csv',
@@ -115,10 +120,21 @@ document.addEventListener('alpine:init', () => {
             aiLoading: false,
             aiDesignMessage: '',
             aiDesignError: false,
+            previewLoading: false,
+            previewError: '',
+            previewImage: '',
+            previewRows: 0,
+            previewTips: [],
+            previewRequest: 0,
             init() {
                 window.addEventListener('table-changed', (e) => {
                     if (e.detail) this.loadColumns(e.detail);
-                    else this.availableFields = [];
+                    else {
+                        this.metadataRequest++;
+                        this.metadataLoading = false;
+                        this.metadataError = 'Select a base table to load report metadata.';
+                        this.availableFields = [];
+                    }
                 });
 
                 const baseTableSelect = document.querySelector('#id_base_table');
@@ -141,8 +157,63 @@ document.addEventListener('alpine:init', () => {
             get supportsAiSummary() {
                 return ['pdf', 'xlsx', 'json'].includes(this.exportFormat);
             },
+            closePreview() {
+                this.previewRequest++;
+                this.previewImage = '';
+                this.previewLoading = false;
+            },
+            async previewChart() {
+                const requestId = ++this.previewRequest;
+                this.previewImage = '';
+                this.previewError = '';
+                this.previewLoading = true;
+                this.$refs.previewDialog.showModal();
+                try {
+                    const form = this.$el.closest('form');
+                    const csrfToken = form?.querySelector('[name=csrfmiddlewaretoken]')?.value;
+                    if (!form?.dataset.previewUrl || !csrfToken) {
+                        throw new Error('Chart preview is unavailable. Refresh the page and try again.');
+                    }
+                    const response = await fetch(form.dataset.previewUrl, {
+                        method: 'POST',
+                        cache: 'no-store',
+                        headers: {
+                            'Content-Type': 'application/json',
+                            'X-CSRFToken': csrfToken
+                        },
+                        body: JSON.stringify({
+                            source_id: document.querySelector('#id_source').value,
+                            table_id: document.querySelector('#id_base_table').value,
+                            report_id: form.dataset.reportId,
+                            config: {
+                                reportType: this.reportType,
+                                selectedColumns: this.selectedColumns,
+                                selectedRelationships: this.selectedRelationships,
+                                showTotals: this.showTotals,
+                                summaryPosition: this.summaryPosition,
+                                chart: this.chart
+                            }
+                        })
+                    });
+                    const result = await response.json().catch(() => {
+                        throw new Error('Chart preview could not be authorized or returned an invalid response. Refresh the page and check your permissions.');
+                    });
+                    if (!response.ok) throw new Error(result.error || 'Preview request failed.');
+                    if (requestId !== this.previewRequest) return;
+                    this.previewImage = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(result.svg);
+                    this.previewRows = result.row_count;
+                    this.previewTips = result.recommendations;
+                } catch (error) {
+                    if (requestId === this.previewRequest) {
+                        this.previewError = error.message || 'Could not load the chart preview.';
+                    }
+                } finally {
+                    if (requestId === this.previewRequest) this.previewLoading = false;
+                }
+            },
             loadColumns(tableId) {
                 const normalizedTableId = String(tableId);
+                const requestId = ++this.metadataRequest;
                 if (this.activeTableId && this.activeTableId !== normalizedTableId) {
                     this.selectedColumns = [];
                     this.selectedRelationships = [];
@@ -155,11 +226,13 @@ document.addEventListener('alpine:init', () => {
                     };
                 }
                 this.activeTableId = normalizedTableId;
+                this.metadataLoading = true;
+                this.metadataError = '';
                 this.availableFields = [];
                 this.baseFields = [];
                 this.relatedTables = [];
 
-                Promise.all([
+                return Promise.all([
                     fetch("/reports/ajax/load-columns/?table_id=" + encodeURIComponent(tableId)),
                     fetch("/reports/ajax/load-related-tables/?source_id=" +
                         encodeURIComponent(document.querySelector('#id_source')?.value || '') +
@@ -173,8 +246,13 @@ document.addEventListener('alpine:init', () => {
                             columnsResponse.json(),
                             relationshipsResponse.json()
                         ]);
+                        if (requestId !== this.metadataRequest) return;
                         const baseTableSelect = document.querySelector('#id_base_table');
                         if (baseTableSelect && String(baseTableSelect.value) !== normalizedTableId) return;
+                        if (!Array.isArray(columns) || !Array.isArray(relatedTables)
+                            || relatedTables.some(table => !Array.isArray(table.fields))) {
+                            throw new Error('The metadata endpoint returned an invalid response.');
+                        }
 
                         const selectedOption = baseTableSelect?.selectedOptions[0];
                         const baseTableName = selectedOption?.textContent || 'Base table';
@@ -188,11 +266,12 @@ document.addEventListener('alpine:init', () => {
                         this.relatedTables = relatedTables.map(table => ({
                             ...table,
                             key: String(table.key),
+                            parent_key: table.parent_key == null ? null : String(table.parent_key),
                             fields: table.fields.map(fieldName => ({
                                 field: `${table.key}:${fieldName}`,
                                 table_key: String(table.key),
                                 table_id: Number(table.table_id),
-                                table_name: table.label,
+                                table_name: table.path_label || table.label,
                                 field_name: fieldName
                             }))
                         }));
@@ -210,15 +289,32 @@ document.addEventListener('alpine:init', () => {
                                     ? { ...field, label: column.label || column.field, aggregate: column.aggregate || '' }
                                     : column;
                             }
-                            return column;
+                            const fields = column.table_key === 'base'
+                                ? this.baseFields
+                                : (this.relatedTables.find(table => table.key === String(column.table_key))?.fields || []);
+                            const field = fields.find(item => item.field_name === column.field_name);
+                            return field ? { ...column, ...field } : column;
                         });
-                        const validKeys = new Set(this.relatedTables.map(table => table.key));
-                        this.selectedRelationships = this.selectedRelationships
-                            .map(String)
-                            .filter(key => validKeys.has(key));
+                        this.selectedRelationships = this.selectedRelationships.map(String);
                         this.refreshAvailableFields();
+                        this.metadataLoading = false;
                     })
-                    .catch(err => console.error("Failed to load table columns:", err));
+                    .catch(err => {
+                        if (requestId !== this.metadataRequest) return;
+                        this.metadataLoading = false;
+                        this.metadataError = 'Could not load table fields or relationships. Retry before saving.';
+                        console.error("Failed to load table metadata:", err);
+                    });
+            },
+            get visibleRelatedTables() {
+                const selected = new Set(this.selectedRelationships.map(String));
+                return this.relatedTables.filter(table => !table.parent_key || selected.has(table.parent_key));
+            },
+            get hasInvalidRelationships() {
+                const tables = new Map(this.relatedTables.map(table => [table.key, table]));
+                const selected = new Set(this.selectedRelationships.map(String));
+                return [...selected].some(key => !tables.has(key)
+                    || (tables.get(key).parent_key && !selected.has(tables.get(key).parent_key)));
             },
             refreshAvailableFields() {
                 const selectedKeys = new Set(this.selectedRelationships.map(String));
@@ -234,13 +330,14 @@ document.addEventListener('alpine:init', () => {
                 if (this.selectedRelationships.includes(key)) {
                     const categoryColumn = this.selectedColumns[this.chart.categoryIndex];
                     const valueColumn = this.selectedColumns[this.chart.valueIndex];
-                    this.selectedRelationships = this.selectedRelationships.filter(item => item !== key);
-                    this.selectedColumns = this.selectedColumns.filter(column => column.table_key !== key);
+                    const removed = item => String(item) === key || String(item).startsWith(key + '/');
+                    this.selectedRelationships = this.selectedRelationships.filter(item => !removed(item));
+                    this.selectedColumns = this.selectedColumns.filter(column => !removed(column.table_key));
                     this.chart.categoryIndex = this.selectedColumns.indexOf(categoryColumn);
                     this.chart.valueIndex = this.selectedColumns.indexOf(valueColumn);
                     if (this.chart.categoryIndex < 0) this.chart.categoryIndex = null;
                     if (this.chart.valueIndex < 0) this.chart.valueIndex = null;
-                } else {
+                } else if (!table.parent_key || this.selectedRelationships.includes(table.parent_key)) {
                     this.selectedRelationships.push(key);
                 }
                 this.refreshAvailableFields();
@@ -313,6 +410,11 @@ document.addEventListener('alpine:init', () => {
                     this.aiDesignMessage = 'Select a data source and base table first.';
                     return;
                 }
+                if (this.metadataLoading || this.metadataError) {
+                    this.aiDesignError = true;
+                    this.aiDesignMessage = 'Load the table metadata before generating a draft.';
+                    return;
+                }
                 if (!this.aiDescription.trim()) {
                     this.aiDesignError = true;
                     this.aiDesignMessage = 'Describe the report you want to create.';
@@ -359,10 +461,17 @@ document.addEventListener('alpine:init', () => {
 
                     const previousChart = this.chart;
                     const previousChartColumns = this.selectedColumns;
-                    this.selectedRelationships = config.selectedRelationships.map(String);
-                    this.refreshAvailableFields();
-                    this.selectedColumns = config.selectedColumns.map(column => {
-                        const field = this.availableFields.find(
+                    if (this.metadataLoading || this.metadataError || String(tableId) !== this.activeTableId) {
+                        throw new Error('The table metadata changed. Reload it before applying the draft.');
+                    }
+                    const draftRelationships = config.selectedRelationships.map(String);
+                    const draftFields = [
+                        ...this.baseFields,
+                        ...this.relatedTables.filter(table => draftRelationships.includes(table.key))
+                            .flatMap(table => table.fields)
+                    ];
+                    const draftColumns = config.selectedColumns.map(column => {
+                        const field = draftFields.find(
                             available => available.table_key === String(column.table_key)
                                 && available.field_name === column.field_name
                         );
@@ -375,6 +484,9 @@ document.addEventListener('alpine:init', () => {
                             aggregate: column.aggregate
                         };
                     });
+                    this.selectedRelationships = draftRelationships;
+                    this.refreshAvailableFields();
+                    this.selectedColumns = draftColumns;
                     const remapChartIndex = index => {
                         if (!Number.isInteger(index)) return null;
                         const previousColumn = previousChartColumns[index];

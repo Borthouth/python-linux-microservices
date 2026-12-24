@@ -200,9 +200,10 @@ CONTROL_GUIDES = (
         (
             "Open Reports and select Create Report.",
             "Enter a name, choose an accessible data source and base table, and select fields in the visual builder.",
+            "Select a related table to reveal its fields and any outgoing foreign keys to a second related table.",
             "Choose Tabular Detail or Grouped Summary, select an export format, and select Save Report.",
         ),
-        "A report definition does not by itself grant access to the source or permission to run the report.",
+        "Joins can multiply rows and affect aggregates, especially with reverse relationships or duplicate keys. Re-run ingestion for new fields; CDC historical data needs a coordinated snapshot. A report definition does not grant source or run access.",
         "reports:report_list", "Open Reports",
     ),
     Guide(
@@ -324,6 +325,18 @@ CONTROL_GUIDES = (
             "Save the account and provide its sign-in details through an appropriate secure channel.",
         ),
         "The username is generated when the account is created. Control Plane and Operations accounts are separate.",
+        "control_plane:account_list", "Open Control Plane Accounts",
+    ),
+    Guide(
+        "control-account-archive", "Archive or restore a Control Plane account",
+        "Remove an inactive account from the active list or restore its identity.",
+        ("view_accounts", "manage_accounts"),
+        (
+            "Open Governance > Control Plane Accounts and deactivate the account before selecting Archive.",
+            "Open Archived Accounts and find the account, then select Restore.",
+            "A restored account remains inactive; activate it from Control Plane Accounts only when appropriate.",
+        ),
+        "Archiving retains the account's audit history. Restore can fail if its email address is already in use.",
         "control_plane:account_list", "Open Control Plane Accounts",
     ),
     Guide(

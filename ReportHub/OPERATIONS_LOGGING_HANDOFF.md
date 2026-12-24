@@ -114,6 +114,9 @@ Next work, not implemented or validated by the UI milestone:
    recovery, saturation/full disk and explicit loss reporting using disposable
    infrastructure. Benchmark storage/query impact and varied AI samples;
    bounded prompts do not guarantee a fixed total analysis duration.
+   A December 23 supervisor regression uses mocked processes and validation to
+   check rollback after an unhealthy candidate followed by a successful
+   selection. It does not validate live Collector recovery or queue persistence.
 4. Agree retention/quotas for raw ClickHouse logs, PostgreSQL result snapshots,
    AI runs and their audit copies. No automatic raw-log TTL is configured;
    per-entry Delete is not an audit-retention policy.

@@ -1529,3 +1529,181 @@ class ClickHouseReportQueryTests(TestCase):
                 report,
                 [{"table_key": "base", "field_name": "id"}],
             )
+
+    def make_region_path(self):
+        region = SourceTable.objects.create(
+            source=self.source, schema_name="public", table_name="regions",
+        )
+        for table, field in ((self.customers, "region_id"), (region, "id"), (region, "name")):
+            SourceField.objects.create(table=table, field_name=field, data_type="integer")
+        relationship = SourceRelationship.objects.create(
+            source=self.source, from_schema="public", from_table="customers",
+            from_field="region_id", to_schema="public", to_table="regions",
+            to_field="id", constraint_name="fk_customers_regions",
+        )
+        direct = str(self.customer_relationship.pk)
+        return region, relationship, direct, f"{direct}/{relationship.pk}"
+
+    def test_two_hop_grouped_summary_composite_and_cdc(self):
+        region, relationship, direct, _ = self.make_region_path()
+        second = SourceRelationship.objects.create(
+            source=self.source, from_schema="public", from_table="customers",
+            from_field="region`code", to_schema="public", to_table="regions",
+            to_field="code`part", constraint_name="fk_customers_regions",
+        )
+        key = ",".join(str(pk) for pk in sorted((relationship.pk, second.pk)))
+        path = f"{direct}/{key}"
+        region.cdc_managed = True
+        region.clickhouse_physical_table = "region_generation"
+        region.save(update_fields=["cdc_managed", "clickhouse_physical_table"])
+        self.customers.clickhouse_uses_replacing_merge_tree = True
+        self.customers.save(update_fields=["clickhouse_uses_replacing_merge_tree"])
+        report = self.make_report(self.orders, [path, direct])
+        report.config = {"reportType": "grouped_summary"}
+
+        query, headers, aggregates = build_clickhouse_report_query(report, [
+            {"table_key": path, "field_name": "name", "label": "Region"},
+            {"table_key": direct, "field_name": "id", "aggregate": "COUNT"},
+            {"field_name": "id", "aggregate": "SUM"},
+        ])
+
+        self.assertIn("LEFT JOIN `source_", query)
+        self.assertIn("AS t1 FINAL ON t0.`customer_id` = t1.`id`", query)
+        self.assertIn(
+            "LEFT JOIN (SELECT * FROM `region_generation` FINAL WHERE `_cdc_deleted` = 0) "
+            "AS t2 ON t1.`region_id` = t2.`id` AND t1.`region``code` = t2.`code``part`",
+            query,
+        )
+        self.assertIn("t2.`name` AS `column_0`", query)
+        self.assertIn("COUNT(t1.`id`) AS `column_1`", query)
+        self.assertIn("SUM(t0.`id`) AS `column_2`", query)
+        self.assertIn("GROUP BY t2.`name`", query)
+        self.assertEqual(headers, ["Region", "COUNT(id)", "SUM(id)"])
+        self.assertEqual(aggregates, ["", "COUNT", "SUM"])
+
+    def test_two_branches_to_same_tables_use_distinct_path_aliases(self):
+        _, _, direct, path = self.make_region_path()
+        alternate = SourceRelationship.objects.create(
+            source=self.source, from_schema="public", from_table="orders",
+            from_field="billing_customer_id", to_schema="public", to_table="customers",
+            to_field="id", constraint_name="fk_billing_customer",
+        )
+        alternate_key = str(alternate.pk)
+        alternate_path = f"{alternate_key}/{path.split('/')[1]}"
+        report = self.make_report(self.orders, [direct, alternate_key, path, alternate_path])
+        query, _, _ = build_clickhouse_report_query(report, [
+            {"table_key": path, "field_name": "name"},
+            {"table_key": alternate_path, "field_name": "name"},
+        ])
+        self.assertIn("t1.`region_id` = t3.`id`", query)
+        self.assertIn("t2.`region_id` = t4.`id`", query)
+        self.assertIn("t3.`name` AS `column_0`", query)
+        self.assertIn("t4.`name` AS `column_1`", query)
+
+    def test_two_hop_after_reverse_composite_direct_join(self):
+        SourceField.objects.create(table=self.orders, field_name="region_id", data_type="integer")
+        region = SourceTable.objects.create(
+            source=self.source, schema_name="public", table_name="regions",
+        )
+        SourceField.objects.create(table=region, field_name="name", data_type="text")
+        direct_second = SourceRelationship.objects.create(
+            source=self.source, from_schema="public", from_table="orders",
+            from_field="customer_code", to_schema="public", to_table="customers",
+            to_field="code", constraint_name="fk_orders_customers",
+        )
+        next_relationship = SourceRelationship.objects.create(
+            source=self.source, from_schema="public", from_table="orders",
+            from_field="region_id", to_schema="public", to_table="regions",
+            to_field="id", constraint_name="fk_orders_regions",
+        )
+        direct = ",".join(str(pk) for pk in sorted((self.customer_relationship.pk, direct_second.pk)))
+        path = f"{direct}/{next_relationship.pk}"
+        query, _, _ = build_clickhouse_report_query(
+            self.make_report(self.customers, [direct, path]),
+            [{"table_key": path, "field_name": "name"}],
+        )
+        self.assertIn("t0.`id` = t1.`customer_id` AND t0.`code` = t1.`customer_code`", query)
+        self.assertIn("t1.`region_id` = t2.`id`", query)
+        self.assertIn("t2.`name` AS `column_0`", query)
+
+    def test_two_hop_tabular_validates_fields_and_related_table(self):
+        region, _, direct, path = self.make_region_path()
+        report = self.make_report(self.orders, [direct, path])
+        query, headers, aggregates = build_clickhouse_report_query(report, [
+            {"table_key": path, "field_name": "name", "aggregate": "COUNT"},
+        ])
+        self.assertIn("t2.`name` AS `column_0`", query)
+        self.assertNotIn("GROUP BY", query)
+        self.assertEqual(headers, ["name"])
+        self.assertEqual(aggregates, ["COUNT"])
+        with self.assertRaisesMessage(ValueError, "does not belong"):
+            build_clickhouse_report_query(
+                report, [{"table_key": path, "field_name": "customer_id"}],
+            )
+        region.delete()
+        with self.assertRaisesMessage(ValueError, "Related table public.regions is not available"):
+            build_clickhouse_report_query(report, ["id"])
+
+    def test_rejects_invalid_two_hop_paths(self):
+        _, relationship, direct, path = self.make_region_path()
+        reverse = SourceRelationship.objects.create(
+            source=self.source, from_schema="public", from_table="regions",
+            from_field="customer_id", to_schema="public", to_table="customers",
+            to_field="id", constraint_name="fk_regions_customers",
+        )
+        cycle = SourceRelationship.objects.create(
+            source=self.source, from_schema="public", from_table="customers",
+            from_field="order_id", to_schema="public", to_table="orders",
+            to_field="id", constraint_name="fk_customers_orders",
+        )
+        self_join = SourceRelationship.objects.create(
+            source=self.source, from_schema="public", from_table="customers",
+            from_field="parent_id", to_schema="public", to_table="customers",
+            to_field="id", constraint_name="fk_customer_parent",
+        )
+        other_source = SourceProfile.objects.create(
+            name="Other query source", host="localhost", port=3306,
+            database_name="other", username="test_user",
+        )
+        foreign = SourceRelationship.objects.create(
+            source=other_source, from_schema="public", from_table="customers",
+            from_field="region_id", to_schema="public", to_table="regions",
+            to_field="id", constraint_name="fk_other",
+        )
+        for keys in (
+            [path], [direct, path, path], [direct, f"{direct}/"],
+            [direct, f"/{relationship.pk}"], [direct, f"{path}/{relationship.pk}"],
+            [direct, f"{direct}/{reverse.pk}"], [direct, f"{direct}/{cycle.pk}"],
+            [direct, f"{direct}/{self_join.pk}"], [direct, f"{direct}/{foreign.pk}"],
+            [direct, f"{direct}/999999999"], [direct, f"{direct}/{direct}"],
+        ):
+            with self.subTest(keys=keys), self.assertRaises(ValueError):
+                build_clickhouse_report_query(self.make_report(self.orders, keys), ["id"])
+
+    def test_rejects_two_hop_from_direct_self_join_and_cross_source_base(self):
+        self_join = SourceRelationship.objects.create(
+            source=self.source, from_schema="public", from_table="orders",
+            from_field="parent_id", to_schema="public", to_table="orders",
+            to_field="id", constraint_name="fk_orders_parent",
+        )
+        key = str(self_join.pk)
+        with self.assertRaises(ValueError):
+            build_clickhouse_report_query(
+                self.make_report(self.orders, [key, f"{key}/{self.customer_relationship.pk}"]),
+                ["id"],
+            )
+        other_source = SourceProfile.objects.create(
+            name="Different base source", host="localhost", port=3306,
+            database_name="other", username="test_user",
+        )
+        self.orders.source = other_source
+        with self.assertRaises(ValueError):
+            build_clickhouse_report_query(self.make_report(self.orders, []), ["id"])
+
+    def test_second_hop_field_requires_selected_path(self):
+        _, _, direct, path = self.make_region_path()
+        with self.assertRaisesMessage(ValueError, "not joined"):
+            build_clickhouse_report_query(
+                self.make_report(self.orders, [direct]),
+                [{"table_key": path, "field_name": "name"}],
+            )

@@ -6,7 +6,7 @@ from django.http import JsonResponse
 from django.db.models import OuterRef, Subquery
 from django.db import transaction
 from django.core.paginator import Paginator
-from django.core.exceptions import PermissionDenied
+from django.core.exceptions import PermissionDenied, ValidationError
 from .models import (
     ReportDefinition, 
     SourceTable, 
@@ -25,6 +25,9 @@ from django.template.loader import render_to_string
 from django.http import HttpResponse
 from django.views.decorators.csrf import csrf_exempt
 from django.views.decorators.http import require_POST
+from django.views.decorators.cache import never_cache
+from clickhouse_connect.driver.exceptions import ClickHouseError
+from django.db import DatabaseError
 from control_plane.access import has_profile_permission, profile_permission_required
 from control_plane.models import SourceRelationship
 from .query_builder import relationship_groups
@@ -32,9 +35,94 @@ from .ai_design import OllamaUnavailable, generate_report_design
 from .access import profile_source_grants, report_access_start
 from .email_webhooks import handle_email_webhook
 from .metadata_views import guard_report_creation, guard_report_mutation
+from .charting import build_chart_data
+from .chart_preview import preview_source_guard, preview_rows, render_preview
+from .query_builder import build_clickhouse_report_query
 
 
 logger = logging.getLogger(__name__)
+
+
+@login_required
+@profile_permission_required("manage_reports")
+@require_POST
+@never_cache
+def chart_preview(request):
+    try:
+        if int(request.META.get("CONTENT_LENGTH") or 0) > 65536:
+            raise ValueError("Preview configuration is too large.")
+        payload = json.loads(request.body)
+        if not isinstance(payload, dict):
+            raise ValueError("Preview configuration must be an object.")
+        config = payload.get("config")
+        if not isinstance(config, dict):
+            raise ValueError("Preview configuration must be an object.")
+        if config.get("reportType", "tabular") not in ("tabular", "grouped_summary"):
+            raise ValueError("Choose a supported report layout.")
+        columns = config.get("selectedColumns")
+        relationships = config.get("selectedRelationships")
+        if not isinstance(columns, list) or not 1 <= len(columns) <= 50:
+            raise ValueError("Select between 1 and 50 report fields.")
+        if not isinstance(relationships, list) or len(relationships) > 20:
+            raise ValueError("Select at most 20 table relationships.")
+        for column in columns:
+            if not isinstance(column, dict) or any(
+                not isinstance(column.get(key, ""), str) or len(column.get(key, "")) > 255
+                for key in ("table_key", "field_name", "field", "label", "aggregate")
+            ):
+                raise ValueError("A selected report field is invalid.")
+        if any(not isinstance(key, str) or len(key) > 255 for key in relationships):
+            raise ValueError("A selected relationship is invalid.")
+        if any(config.get(key) for key in ("filters", "filterConfig", "filter_config")):
+            raise ValueError("Report filters are not supported by this preview.")
+        chart = config.get("chart")
+        build_chart_data(chart, ["field"] * len(columns), [[1] * len(columns)])
+        if not isinstance(chart.get("title", ""), str):
+            raise ValueError("The chart title must be text.")
+        source_id = int(payload.get("source_id"))
+        table_id = int(payload.get("table_id"))
+        if not (0 < source_id < 2**63 and 0 < table_id < 2**63):
+            raise ValueError("Select a valid source and base table.")
+    except (ValueError, TypeError, json.JSONDecodeError, UnicodeDecodeError) as exc:
+        return JsonResponse({"error": str(exc) if isinstance(exc, ValueError) and not isinstance(exc, json.JSONDecodeError) else "Invalid preview configuration."}, status=400)
+
+    account = getattr(request.user, "control_plane_account", None)
+    if (
+        not account or not account.is_active or account.archived_at
+        or not request.user.is_active
+        or not profile_source_grants(account).filter(source_id=source_id).exists()
+    ):
+        raise PermissionDenied
+
+    def make_report():
+        table = SourceTable.objects.select_related("source").get(pk=table_id, source_id=source_id)
+        report_id = payload.get("report_id")
+        if report_id:
+            existing = ReportDefinition.objects.get(pk=report_id)
+            if existing.filter_config:
+                raise ValueError("Preview is unavailable for reports with saved filters.")
+        return ReportDefinition(
+            source=table.source, base_table=table, config=config, join_config=relationships,
+        )
+
+    try:
+        report = make_report()
+        build_clickhouse_report_query(report, columns)
+        with preview_source_guard(source_id):
+            report = make_report()
+            headers, rows = preview_rows(report, config)
+        result = render_preview(config, headers, rows)
+    except (SourceTable.DoesNotExist, ReportDefinition.DoesNotExist, ValidationError):
+        return JsonResponse({"error": "The selected source, table, or report is unavailable."}, status=400)
+    except ValueError as exc:
+        return JsonResponse({"error": str(exc)}, status=400)
+    except (ClickHouseError, DatabaseError, OSError, RuntimeError):
+        logger.exception("Chart preview query or coordination failed")
+        return JsonResponse(
+            {"error": "Preview could not be completed within the safety limits or the data source is unavailable. Try a simpler report or contact an administrator."},
+            status=503,
+        )
+    return JsonResponse(result)
 
 
 def can_view_all_reports(user):
@@ -314,29 +402,32 @@ def ajax_load_related_tables(request):
     except (SourceTable.DoesNotExist, ValueError, TypeError):
         return JsonResponse([], safe=False)
 
-    relationships = SourceRelationship.objects.filter(source_id=source_id).filter(
-        Q(from_schema=base_table.schema_name, from_table=base_table.table_name)
-        | Q(to_schema=base_table.schema_name, to_table=base_table.table_name)
-    )
+    groups = relationship_groups(SourceRelationship.objects.filter(source_id=source_id))
+    tables = {
+        (table.schema_name, table.table_name): table
+        for table in SourceTable.objects.filter(source_id=source_id).prefetch_related('fields')
+    }
+    base_identity = (base_table.schema_name, base_table.table_name)
+    base_label = f"{base_table.schema_name}.{base_table.table_name}"
 
     result = []
-    for group in relationship_groups(relationships):
+    for group in groups:
         first = group[0]
-        from_is_base = (
-            first.from_schema == base_table.schema_name
-            and first.from_table == base_table.table_name
-        )
+        from_identity = (first.from_schema, first.from_table)
+        to_identity = (first.to_schema, first.to_table)
+        from_is_base = from_identity == base_identity
+        if not from_is_base and to_identity != base_identity:
+            continue
         related_schema = first.to_schema if from_is_base else first.from_schema
         related_name = first.to_table if from_is_base else first.from_table
-        related_table = SourceTable.objects.filter(
-            source_id=source_id,
-            schema_name=related_schema,
-            table_name=related_name,
-        ).first()
+        related_identity = (related_schema, related_name)
+        related_table = tables.get(related_identity)
         if related_table is None:
             continue
 
         relationship_ids = sorted(item.pk for item in group)
+        key = ','.join(str(item) for item in relationship_ids)
+        related_label = f"{related_schema}.{related_name}"
         pairs = [
             {
                 'base_field': item.from_field if from_is_base else item.to_field,
@@ -345,15 +436,49 @@ def ajax_load_related_tables(request):
             for item in group
         ]
         result.append({
-            'key': ','.join(str(item) for item in relationship_ids),
+            'key': key,
             'relationship_ids': relationship_ids,
+            'parent_key': None,
             'table_id': related_table.pk,
             'table_name': related_table.table_name,
             'schema_name': related_table.schema_name,
-            'label': f"{related_table.schema_name}.{related_table.table_name}",
+            'label': related_label,
+            'path_label': f"{base_label} → {related_label}",
+            'reverse': not from_is_base,
             'join_pairs': pairs,
-            'fields': list(related_table.fields.values_list('field_name', flat=True)),
+            'fields': [field.field_name for field in related_table.fields.all()],
         })
+
+        if related_identity == base_identity:
+            continue
+        for child_group in groups:
+            child = child_group[0]
+            if (child.from_schema, child.from_table) != related_identity:
+                continue
+            target_identity = (child.to_schema, child.to_table)
+            if target_identity in (base_identity, related_identity):
+                continue
+            target_table = tables.get(target_identity)
+            if target_table is None:
+                continue
+            child_ids = sorted(item.pk for item in child_group)
+            target_label = f"{child.to_schema}.{child.to_table}"
+            result.append({
+                'key': f"{key}/" + ','.join(str(item) for item in child_ids),
+                'parent_key': key,
+                'relationship_ids': child_ids,
+                'table_id': target_table.pk,
+                'table_name': target_table.table_name,
+                'schema_name': target_table.schema_name,
+                'label': target_label,
+                'path_label': f"{base_label} → {related_label} → {target_label}",
+                'reverse': False,
+                'join_pairs': [
+                    {'base_field': item.from_field, 'related_field': item.to_field}
+                    for item in child_group
+                ],
+                'fields': [field.field_name for field in target_table.fields.all()],
+            })
 
     return JsonResponse(result, safe=False)
 

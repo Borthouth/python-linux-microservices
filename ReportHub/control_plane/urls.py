@@ -49,6 +49,7 @@ urlpatterns = [
     path('cdc/failures/', dashboard.cdc_failure_history_view, name='cdc_failure_history'),
     path('cdc/rebuilds/', cdc_rebuilds.cdc_rebuild_list_view, name='cdc_rebuild_list'),
     path('cdc/rebuilds/sources/<int:source_pk>/', cdc_rebuilds.cdc_rebuild_source_tables_view, name='cdc_rebuild_source_tables'),
+    path('cdc/rebuilds/sources/<int:source_pk>/rebaseline/', cdc_rebuilds.cdc_rebuild_source_rebaseline_view, name='cdc_rebuild_source_rebaseline'),
     path('cdc/rebuilds/tables/<int:source_table_pk>/history/', cdc_rebuilds.cdc_rebuild_table_history_view, name='cdc_rebuild_table_history'),
     path('cdc/rebuilds/tables/<int:source_table_pk>/start/', cdc_rebuilds.cdc_rebuild_start_view, name='cdc_rebuild_start'),
     path('cdc/rebuilds/<int:rebuild_pk>/resume/', cdc_rebuilds.cdc_rebuild_resume_view, name='cdc_rebuild_resume'),

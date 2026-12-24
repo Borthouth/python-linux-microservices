@@ -50,6 +50,8 @@ def relationship_groups(relationships):
 
 def build_clickhouse_report_query(report, selected_columns):
     base_table = report.base_table
+    if base_table.source_id != report.source_id:
+        raise ValueError("The base table must belong to the report source.")
     config = report.config if isinstance(report.config, dict) else {}
     report_type = config.get("reportType", "tabular")
     if report_type not in {"tabular", "grouped_summary"}:
@@ -62,31 +64,52 @@ def build_clickhouse_report_query(report, selected_columns):
 
     relationships = SourceRelationship.objects.filter(source=report.source)
     groups = relationship_groups(relationships)
-    groups_by_key = {
-        ",".join(str(item.pk) for item in sorted(group, key=lambda item: item.pk)): group
-        for group in groups
-    }
+    groups_by_key = {}
+    for group in groups:
+        group = sorted(group, key=lambda item: item.pk)
+        groups_by_key[",".join(str(item.pk) for item in group)] = group
 
     if len(set(requested_keys)) != len(requested_keys):
         raise ValueError("The report contains duplicate table relationships.")
-    if any(key not in groups_by_key for key in requested_keys):
-        raise ValueError("A selected foreign-key relationship no longer exists.")
+    for key in requested_keys:
+        parts = key.split("/")
+        if len(parts) > 2 or any(part not in groups_by_key for part in parts):
+            raise ValueError("A selected foreign-key relationship no longer exists.")
+        if len(parts) == 2 and parts[0] not in requested_keys:
+            raise ValueError("A selected relationship path is missing its parent.")
 
     base_key = "base"
     joined_tables = {base_key: (base_table, "t0")}
     join_clauses = []
-    for alias_index, relationship_key in enumerate(requested_keys, start=1):
-        group = groups_by_key[relationship_key]
+    # Parents must be joined before children, even when saved in the opposite order.
+    ordered_keys = sorted(requested_keys, key=lambda key: key.count("/"))
+    for alias_index, relationship_key in enumerate(ordered_keys, start=1):
+        parts = relationship_key.split("/")
+        group = groups_by_key[parts[-1]]
         first = group[0]
+        parent_table, parent_alias = joined_tables[parts[0]] if len(parts) == 2 else joined_tables[base_key]
         from_is_base = (
-            first.from_schema == base_table.schema_name
-            and first.from_table == base_table.table_name
+            first.from_schema == parent_table.schema_name
+            and first.from_table == parent_table.table_name
         )
         to_is_base = (
-            first.to_schema == base_table.schema_name
-            and first.to_table == base_table.table_name
+            first.to_schema == parent_table.schema_name
+            and first.to_table == parent_table.table_name
         )
-        if not from_is_base and not to_is_base:
+        if len(parts) == 2:
+            if not from_is_base:
+                raise ValueError("A second-hop relationship must start at its parent table.")
+            if (
+                (parent_table.schema_name, parent_table.table_name)
+                == (base_table.schema_name, base_table.table_name)
+                or (first.to_schema, first.to_table)
+                in {
+                    (base_table.schema_name, base_table.table_name),
+                    (parent_table.schema_name, parent_table.table_name),
+                }
+            ):
+                raise ValueError("A relationship path cannot contain a cycle or self join.")
+        elif not from_is_base and not to_is_base:
             raise ValueError("Selected relationships must connect directly to the base table.")
 
         related_schema = first.to_schema if from_is_base else first.from_schema
@@ -106,7 +129,7 @@ def build_clickhouse_report_query(report, selected_columns):
             base_field = relationship.from_field if from_is_base else relationship.to_field
             related_field = relationship.to_field if from_is_base else relationship.from_field
             conditions.append(
-                f"t0.{quote_clickhouse_identifier(base_field)} = "
+                f"{parent_alias}.{quote_clickhouse_identifier(base_field)} = "
                 f"{alias}.{quote_clickhouse_identifier(related_field)}"
             )
 

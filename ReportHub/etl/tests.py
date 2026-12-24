@@ -33,6 +33,7 @@ from control_plane.metadata_guard import (
 from control_plane.models import (
     CdcExecutionFailure,
     CdcSourceExternalOperation,
+    CdcSourceRebaseline,
     CdcTableRebuild,
     CdcToBatchTableCheckpoint,
     CdcToBatchTransition,
@@ -44,9 +45,13 @@ from control_plane.models import (
 )
 from etl.tasks import (
     _acquire_cdc_ingestion_lock,
+    _claim_cdc_rebuild_snapshot_batch,
+    _queue_cdc_source_rebaseline_step,
+    _release_cdc_rebuild_snapshot_batch,
     _release_cdc_ingestion_lock,
     _run_scheduled_cdc_ingestion,
     _rebuild_cdc_table,
+    create_cdc_table_rebuild_record,
     create_source_engine,
     execute_cdc_to_batch_transition_task,
     backfill_source_to_clickhouse_task,
@@ -57,6 +62,7 @@ from etl.tasks import (
     parse_ingestion_watermark,
     read_mongo_chunks,
     rebuild_cdc_table_task,
+    rebaseline_cdc_source_task,
     stage_cdc_to_batch_transition_task,
     serialize_ingestion_watermark,
     trigger_all_active_clickhouse_backfill_task,
@@ -377,6 +383,11 @@ class IngestionWatermarkTests(SimpleTestCase):
 
 class DebeziumConnectorConfigTests(SimpleTestCase):
     def setUp(self):
+        self.topic_history_patcher = patch(
+            "etl.cdc.register_cdc_topic_history"
+        )
+        self.topic_history_patcher.start()
+        self.addCleanup(self.topic_history_patcher.stop)
         self.table = SimpleNamespace(
             schema_name="sales",
             table_name="orders",
@@ -1453,13 +1464,18 @@ class CdcConsumerTests(SimpleTestCase):
         clickhouse_client = MagicMock()
 
         drained = consume_cdc_table_rebuild_batch(
-            recovery, self.profile, self.table, clickhouse_client, batch_size=10
+            recovery, self.profile, self.table, clickhouse_client, batch_size=10,
+            snapshot_batch_id="batch-123",
         )
 
         self.assertTrue(drained)
         self.assertEqual(
             clickhouse_client.insert.call_args.args[1],
             [[1, "snapshot", 1, 0]],
+        )
+        self.assertEqual(
+            clickhouse_client.insert.call_args.kwargs["settings"],
+            {"query_id": "cdc_rebuild_batch_batch-123"},
         )
         consumer.commit.assert_called_once()
 
@@ -1587,6 +1603,108 @@ class CdcConsumerTests(SimpleTestCase):
         clickhouse_client.insert.assert_called_once()
         self.consumer.commit.assert_called_once()
         self.consumer.close.assert_called_once()
+
+    @patch("etl.cdc.validate_cdc_topic_history", side_effect=RuntimeError("topic history changed"))
+    @patch("etl.cdc._create_cdc_table")
+    @patch("etl.cdc._required_field_names", return_value=["event_id", "value"])
+    @patch("etl.cdc.KafkaConsumer")
+    def test_topic_history_failure_prevents_source_warehouse_writes(
+        self, kafka_consumer, required_fields, create_table, validate_history
+    ):
+        kafka_consumer.return_value = self.consumer
+        client = MagicMock()
+
+        with self.assertRaisesMessage(RuntimeError, "topic history changed"):
+            _consume_source_cdc_group(
+                self.profile,
+                client,
+                [self.table],
+                10,
+                "group",
+                validate_topic_history=True,
+                generation_key="reporthub-source-12",
+            )
+
+        create_table.assert_not_called()
+        client.insert.assert_not_called()
+        self.consumer.commit.assert_not_called()
+        validate_history.assert_called_once_with(
+            {self.message.topic: self.table}, "reporthub-source-12",
+        )
+
+    @patch(
+        "etl.cdc.validate_cdc_topic_history",
+        side_effect=[None, None, RuntimeError("topic history changed before commit")],
+    )
+    @patch("etl.cdc._create_cdc_table", return_value=("`warehouse_events`", ["event_id", "value"]))
+    @patch("etl.cdc._required_field_names", return_value=["event_id", "value"])
+    @patch("etl.cdc.KafkaConsumer")
+    def test_topic_history_change_before_commit_leaves_offsets_uncommitted(
+        self, kafka_consumer, required_fields, create_table, validate_history
+    ):
+        kafka_consumer.return_value = self.consumer
+        client = MagicMock()
+
+        with self.assertRaisesMessage(
+            RuntimeError, "topic history changed before commit",
+        ):
+            _consume_source_cdc_group(
+                self.profile,
+                client,
+                [self.table],
+                10,
+                "group",
+                validate_topic_history=True,
+                generation_key="reporthub-source-12",
+            )
+
+        client.insert.assert_called_once()
+        self.consumer.commit.assert_not_called()
+        self.assertEqual(validate_history.call_count, 3)
+
+    @patch("etl.cdc.validate_cdc_topic_history", side_effect=RuntimeError("topic history changed"))
+    @patch("etl.cdc._create_cdc_table")
+    @patch("etl.cdc._required_field_names", return_value=["event_id", "value"])
+    @patch("etl.cdc.KafkaConsumer")
+    def test_rebuild_topic_history_failure_prevents_stage_writes(
+        self, kafka_consumer, required_fields, create_table, validate_history
+    ):
+        kafka_consumer.return_value = self.consumer
+        notification_topic = "rebuild-generation.notifications"
+        data_topic = _topic_name(self.profile, self.table, "rebuild-generation")
+        data_partition = TopicPartition(data_topic, 0)
+        notification_partition = TopicPartition(notification_topic, 0)
+        self.consumer.assignment.return_value = {
+            data_partition, notification_partition,
+        }
+        recovery = SimpleNamespace(
+            pk=7,
+            connector_name="rebuild-generation",
+            topic_prefix="rebuild-generation",
+            notification_topic=notification_topic,
+            consumer_group="rebuild-generation-group",
+            snapshot_end_offsets={},
+            status="SNAPSHOTTING",
+            Status=SimpleNamespace(CUTOVER_PENDING="CUTOVER_PENDING"),
+        )
+        client = MagicMock()
+
+        with self.assertRaisesMessage(RuntimeError, "topic history changed"):
+            consume_cdc_table_rebuild_batch(
+                recovery,
+                self.profile,
+                self.table,
+                client,
+                batch_size=10,
+                validate_topic_history=True,
+            )
+
+        create_table.assert_not_called()
+        client.insert.assert_not_called()
+        self.consumer.commit.assert_not_called()
+        validate_history.assert_called_once_with(
+            [data_topic, notification_topic], "rebuild-generation",
+        )
 
     @patch("etl.cdc._create_cdc_table", return_value=("`warehouse_events`", ["event_id", "value"]))
     @patch("etl.cdc._required_field_names", return_value=["event_id", "value"])
@@ -3509,6 +3627,29 @@ class CdcExternalOperationTests(TransactionTestCase):
             _begin_cdc_external_operation(self.source.pk, "invalid")
         with self.assertRaisesRegex(ValueError, "task ID"):
             _begin_cdc_external_operation(self.source.pk, "INGESTION", "x" * 256)
+
+    def test_blocked_rebaseline_denies_external_operation_admission(self):
+        run = CdcSourceRebaseline.objects.create(
+            source=self.source, status=CdcSourceRebaseline.Status.BLOCKED,
+        )
+        for kind in CdcSourceExternalOperation.Kind.values:
+            with self.subTest(kind=kind):
+                with self.assertRaisesRegex(RuntimeError, "rebaseline is active"):
+                    _begin_cdc_external_operation(
+                        self.source.pk, kind, source_rebaseline_pk=run.pk,
+                    )
+        self.assertFalse(CdcSourceExternalOperation.objects.filter(source=self.source).exists())
+
+    def test_running_rebaseline_rejects_rebuild_external_operation_without_fence(self):
+        run = CdcSourceRebaseline.objects.create(
+            source=self.source, status=CdcSourceRebaseline.Status.RUNNING,
+        )
+        with self.assertRaisesRegex(RuntimeError, "deployment fencing"):
+            _begin_cdc_external_operation(
+                self.source.pk, CdcSourceExternalOperation.Kind.REBUILD,
+                source_rebaseline_pk=run.pk,
+            )
+        self.assertFalse(CdcSourceExternalOperation.objects.filter(source=self.source).exists())
 
     def test_pending_or_ineligible_source_rejects_new_operations(self):
         self.transition.status = CdcToBatchTransition.Status.CUTOVER_PENDING
@@ -5752,6 +5893,7 @@ class CdcToBatchIngestionFenceTests(TransactionTestCase):
             cutover.result(timeout=10)
             self.assertIn("cutover is pending", self.run_ingestion())
             self.assertEqual(consumer.call_count, 1)
+            self.assertTrue(consumer.call_args.kwargs["validate_topic_history"])
             self.assertTrue(any(
                 call.kwargs.get("status") == "SKIPPED"
                 for call in progress.call_args_list
@@ -5837,6 +5979,105 @@ class CdcTableRebuildTaskTests(TestCase):
             data_type="VARCHAR",
         )
 
+    @patch.object(rebuild_cdc_table_task, "apply_async")
+    @patch("etl.cdc.consume_cdc_table_rebuild_batch")
+    @patch("etl.cdc._ensure_connector_config")
+    @patch("etl.cdc._create_cdc_table")
+    @patch("etl.cdc._clickhouse_table_uuid", return_value="stale-observation")
+    @patch("etl.tasks.clickhouse_connect.get_client")
+    def test_completed_rebuild_is_not_modified_by_stale_worker(
+        self, get_client, table_uuid, create_table, ensure_connector,
+        consume_batch, queue_continuation,
+    ):
+        recovery = create_cdc_table_rebuild_record(self.table)
+
+        def finish_before_worker_claims(*args, **kwargs):
+            CdcTableRebuild.objects.filter(pk=recovery.pk).update(
+                status=CdcTableRebuild.Status.SUCCEEDED,
+                active_table_checked=True,
+                active_uuid_before="winner-old-uuid",
+            )
+            return SimpleNamespace(result_rows=[["Atomic"]])
+
+        get_client.return_value.query.side_effect = finish_before_worker_claims
+        result = rebuild_cdc_table_task.apply(
+            args=[self.table.pk, recovery.pk], throw=True,
+        ).get()
+
+        recovery.refresh_from_db()
+        self.assertIn("already succeeded", result)
+        self.assertEqual(recovery.active_uuid_before, "winner-old-uuid")
+        self.assertFalse(recovery.snapshot_batch_inflight)
+        table_uuid.assert_not_called()
+        create_table.assert_not_called()
+        ensure_connector.assert_not_called()
+        consume_batch.assert_not_called()
+        queue_continuation.assert_not_called()
+
+    @patch("etl.cdc.consume_cdc_table_rebuild_batch")
+    @patch("etl.cdc._ensure_connector_config")
+    @patch("etl.cdc._required_field_names", return_value=["event_id", "value"])
+    @patch("etl.cdc._create_cdc_table")
+    @patch("etl.cdc._clickhouse_table_uuid", return_value="active-uuid")
+    @patch("etl.tasks.clickhouse_connect.get_client")
+    def test_uncertain_staging_setup_keeps_snapshot_claim(
+        self, get_client, table_uuid, create_table, required_fields,
+        ensure_connector, consume_batch,
+    ):
+        recovery = create_cdc_table_rebuild_record(self.table)
+        get_client.return_value.query.return_value.result_rows = [["Atomic"]]
+
+        def lost_setup_response(*args, **kwargs):
+            recovery.refresh_from_db()
+            self.assertTrue(recovery.snapshot_batch_inflight)
+            self.assertTrue(recovery.snapshot_batch_id)
+            raise RuntimeError("staging setup response lost")
+
+        create_table.side_effect = lost_setup_response
+        with self.assertRaisesRegex(RuntimeError, "staging setup response lost"):
+            rebuild_cdc_table_task.apply(
+                args=[self.table.pk, recovery.pk], throw=True,
+            ).get()
+
+        recovery.refresh_from_db()
+        self.assertTrue(recovery.snapshot_batch_inflight)
+        self.assertIn("automatic retry is blocked", recovery.last_error)
+        ensure_connector.assert_not_called()
+        consume_batch.assert_not_called()
+
+    @patch("etl.cdc.consume_cdc_table_rebuild_batch")
+    @patch("etl.cdc._ensure_connector_config")
+    @patch("etl.cdc._required_field_names", return_value=["event_id", "value"])
+    @patch("etl.cdc._create_cdc_table")
+    @patch("etl.cdc._clickhouse_table_uuid", side_effect=["active-uuid", "stage-uuid"])
+    @patch("etl.tasks.clickhouse_connect.get_client")
+    def test_uncertain_connector_setup_keeps_snapshot_claim(
+        self, get_client, table_uuid, create_table, required_fields,
+        ensure_connector, consume_batch,
+    ):
+        recovery = create_cdc_table_rebuild_record(self.table)
+        get_client.return_value.query.return_value.result_rows = [["Atomic"]]
+
+        def lost_connector_response(*args, **kwargs):
+            recovery.refresh_from_db()
+            self.assertTrue(recovery.snapshot_batch_inflight)
+            self.assertTrue(recovery.snapshot_batch_id)
+            with self.assertRaisesRegex(RuntimeError, "unresolved snapshot batch"):
+                _claim_cdc_rebuild_snapshot_batch(recovery.pk)
+            raise RuntimeError("connector setup response lost")
+
+        ensure_connector.side_effect = lost_connector_response
+        with self.assertRaisesRegex(RuntimeError, "connector setup response lost"):
+            rebuild_cdc_table_task.apply(
+                args=[self.table.pk, recovery.pk], throw=True,
+            ).get()
+
+        recovery.refresh_from_db()
+        self.assertTrue(recovery.snapshot_batch_inflight)
+        self.assertIn("automatic retry is blocked", recovery.last_error)
+        create_table.assert_called_once()
+        consume_batch.assert_not_called()
+
     @patch("etl.tasks.clickhouse_connect.get_client")
     def test_rebuild_rejected_during_active_transition(self, get_client):
         for status in (
@@ -5886,6 +6127,7 @@ class CdcTableRebuildTaskTests(TestCase):
         self.assertEqual(self.table.cdc_connector_name, "")
         ensure_connector.assert_called_once()
         consume_batch.assert_called_once()
+        self.assertTrue(consume_batch.call_args.kwargs["validate_topic_history"])
         apply_async.assert_called_once_with(
             args=[self.table.pk, recovery.pk],
             countdown=5,
@@ -5951,10 +6193,65 @@ class CdcTableRebuildTaskTests(TestCase):
         recovery.refresh_from_db()
         self.table.refresh_from_db()
         self.assertEqual(recovery.status, CdcTableRebuild.Status.SUCCEEDED)
+        self.assertFalse(recovery.cutover_command_inflight)
+        self.assertTrue(recovery.cutover_command_id)
         self.assertEqual(recovery.previous_connector_name, "old-generation")
         self.assertEqual(self.table.cdc_connector_name, "new-generation")
         self.assertTrue(client.command.call_args.args[0].startswith("EXCHANGE TABLES"))
         connect_request.assert_not_called()
+
+    @patch("etl.cdc.consume_cdc_table_rebuild_batch", return_value=True)
+    @patch("etl.cdc._required_field_names", return_value=["event_id", "value"])
+    @patch("etl.cdc._create_cdc_table")
+    @patch(
+        "etl.cdc._clickhouse_table_uuid",
+        side_effect=["old-uuid", "old-uuid", "stage-uuid"],
+    )
+    @patch("etl.tasks.clickhouse_connect.get_client")
+    def test_lost_cutover_response_blocks_automatic_retry(
+        self, get_client, table_uuid, create_table, required_fields, consume_batch,
+    ):
+        recovery = CdcTableRebuild.objects.create(
+            source_table=self.table,
+            connector_name="new-generation",
+            topic_prefix="new-generation",
+            notification_topic="new-generation.notifications",
+            consumer_group="new-generation-group",
+            staging_table="source_events_new_generation",
+            status=CdcTableRebuild.Status.CUTOVER_PENDING,
+            staging_uuid="stage-uuid",
+            active_uuid_before="old-uuid",
+            active_table_checked=True,
+        )
+        client = get_client.return_value
+        client.query.return_value.result_rows = [["Atomic"]]
+        client.command.side_effect = ConnectionError("response lost")
+
+        with self.assertRaisesMessage(ConnectionError, "response lost"):
+            rebuild_cdc_table_task.apply(
+                args=[self.table.pk, recovery.pk], throw=True
+            )
+
+        recovery.refresh_from_db()
+        self.assertEqual(recovery.status, CdcTableRebuild.Status.CUTOVER_PENDING)
+        self.assertTrue(recovery.cutover_command_inflight)
+        self.assertTrue(recovery.cutover_command_id)
+        self.assertIsNotNone(recovery.cutover_command_started_at)
+        self.assertIn("automatic retry is blocked", recovery.last_error)
+        self.assertEqual(
+            client.command.call_args.kwargs["settings"]["query_id"],
+            recovery.cutover_command_id,
+        )
+
+        with self.assertRaisesMessage(RuntimeError, "unresolved ClickHouse cutover"):
+            rebuild_cdc_table_task.apply(
+                args=[self.table.pk, recovery.pk], throw=True
+            )
+
+        client.command.assert_called_once()
+        get_client.assert_called_once()
+        self.table.refresh_from_db()
+        self.assertEqual(self.table.cdc_connector_name, "")
 
     @patch("etl.cdc.consume_cdc_table_rebuild_batch", return_value=True)
     @patch("etl.cdc._required_field_names", return_value=["event_id", "value"])
@@ -6066,11 +6363,18 @@ class CdcTableRebuildTaskTests(TestCase):
         self.assertEqual(django_cache.get(key), "other-owner")
         get_client.return_value.close.assert_called_once()
 
+    @patch("etl.cdc.consume_cdc_table_rebuild_batch", return_value=True)
+    @patch("etl.cdc._required_field_names", return_value=["event_id", "value"])
+    @patch("etl.cdc._create_cdc_table")
     @patch("etl.tasks._release_cdc_ingestion_lock", side_effect=ConnectionError("release failed"))
-    @patch("etl.cdc._clickhouse_table_uuid", return_value="stage-uuid")
+    @patch(
+        "etl.cdc._clickhouse_table_uuid",
+        side_effect=["old-uuid", "old-uuid", "stage-uuid"],
+    )
     @patch("etl.tasks.clickhouse_connect.get_client")
     def test_rebuild_release_failure_is_surfaced(
-        self, get_client, table_uuid, release_lock,
+        self, get_client, table_uuid, release_lock, create_table,
+        required_fields, consume_batch,
     ):
         recovery = CdcTableRebuild.objects.create(
             source_table=self.table,
@@ -6297,7 +6601,7 @@ class CdcTableRebuildTaskTests(TestCase):
     @patch("etl.cdc._create_cdc_table")
     @patch("etl.cdc._required_field_names", return_value=["event_id", "value"])
     @patch("etl.cdc.consume_cdc_table_rebuild_batch", return_value=True)
-    def test_retry_after_routing_saved_but_status_save_fails(
+    def test_metadata_publish_failure_after_exchange_blocks_retry(
         self, consume, required, create_table, table_uuid, connect_request,
         get_client, make_uuid, release_lock,
     ):
@@ -6333,42 +6637,34 @@ class CdcTableRebuildTaskTests(TestCase):
 
         self.table.refresh_from_db()
         recovery.refresh_from_db()
-        self.assertEqual(self.table.cdc_connector_name, recovery.connector_name)
-        self.assertEqual(self.table.cdc_topic_prefix, recovery.topic_prefix)
+        self.assertEqual(self.table.cdc_connector_name, "")
+        self.assertEqual(self.table.cdc_topic_prefix, "")
         self.assertEqual(recovery.status, CdcTableRebuild.Status.CUTOVER_PENDING)
+        self.assertTrue(recovery.cutover_command_inflight)
         self.assertIn("status save failed", recovery.last_error)
+        self.assertIn("automatic retry is blocked", recovery.last_error)
         clickhouse_client.command.assert_called_once()
 
-        result = rebuild_cdc_table_task.apply(
-            args=[self.table.pk, recovery.pk], throw=True,
-        ).get()
+        with self.assertRaisesMessage(RuntimeError, "unresolved ClickHouse cutover"):
+            rebuild_cdc_table_task.apply(
+                args=[self.table.pk, recovery.pk], throw=True,
+            )
 
         recovery.refresh_from_db()
-        self.assertIn("completed", result)
-        self.assertEqual(recovery.status, CdcTableRebuild.Status.SUCCEEDED)
-        self.assertEqual(recovery.last_error, "")
-        self.assertEqual(recovery.previous_connector_name, "old-generation")
+        self.assertEqual(recovery.status, CdcTableRebuild.Status.CUTOVER_PENDING)
+        self.assertTrue(recovery.cutover_command_inflight)
         connect_request.assert_not_called()
         clickhouse_client.command.assert_called_once()
         consume.assert_called_once()
-        self.assertEqual(release_lock.call_args_list, [
-            call(f"reporthub:cdc-ingestion:{self.source.pk}", "lock-token"),
-            call(f"reporthub:cdc-ingestion:{self.source.pk}", "lock-token"),
-        ])
+        release_lock.assert_called_once_with(
+            f"reporthub:cdc-ingestion:{self.source.pk}", "lock-token",
+        )
         self.assertIsNone(django_cache.get(f"reporthub:cdc-ingestion:{self.source.pk}"))
 
-    @patch("etl.tasks._release_cdc_ingestion_lock", wraps=_release_cdc_ingestion_lock)
-    @patch("etl.tasks.uuid4", return_value=SimpleNamespace(hex="lock-token"))
     @patch("etl.tasks.clickhouse_connect.get_client")
-    @patch("etl.cdc._connect_request")
-    @patch("etl.cdc._clickhouse_table_uuid", side_effect=["stage-uuid", "stage-uuid", ""])
-    def test_cutover_retry_recognizes_exchange_already_completed(
-        self,
-        table_uuid,
-        connect_request,
-        get_client,
-        make_uuid,
-        release_lock,
+    @patch("etl.cdc._clickhouse_table_uuid", return_value="stage-uuid")
+    def test_stale_rebuild_worker_cannot_publish_while_cutover_marker_is_pending(
+        self, table_uuid, get_client,
     ):
         recovery = CdcTableRebuild.objects.create(
             source_table=self.table,
@@ -6387,30 +6683,576 @@ class CdcTableRebuildTaskTests(TestCase):
         clickhouse_client.query.return_value.result_rows = [["Atomic"]]
         get_client.return_value = clickhouse_client
 
-        result = rebuild_cdc_table_task.apply(
-            args=[self.table.pk, recovery.pk],
-            throw=True,
-        )
+        def acquire_lock_with_concurrent_cutover(key, token):
+            acquired = _acquire_cdc_ingestion_lock(key, token)
+            CdcTableRebuild.objects.filter(pk=recovery.pk).update(
+                cutover_command_inflight=True,
+                cutover_command_id="another-workers-query",
+            )
+            return acquired
+
+        with patch(
+            "etl.tasks._acquire_cdc_ingestion_lock",
+            side_effect=acquire_lock_with_concurrent_cutover,
+        ):
+            with self.assertRaisesMessage(RuntimeError, "unresolved ClickHouse"):
+                rebuild_cdc_table_task.apply(
+                    args=[self.table.pk, recovery.pk], throw=True,
+                )
 
         self.table.refresh_from_db()
         recovery.refresh_from_db()
-        self.assertIn("completed", result.get())
-        self.assertEqual(recovery.status, CdcTableRebuild.Status.SUCCEEDED)
+        self.assertEqual(self.table.cdc_connector_name, "")
+        self.assertEqual(self.table.cdc_topic_prefix, "")
+        self.assertEqual(recovery.status, CdcTableRebuild.Status.CUTOVER_PENDING)
+        self.assertTrue(recovery.cutover_command_inflight)
         self.assertEqual(
-            self.table.cdc_connector_name,
-            recovery.connector_name,
-        )
-        self.assertEqual(self.table.cdc_topic_prefix, recovery.topic_prefix)
-        self.assertEqual(
-            [call.args[0] for call in connect_request.call_args_list],
-            [],
+            recovery.cutover_command_id,
+            "another-workers-query",
         )
         clickhouse_client.command.assert_not_called()
         clickhouse_client.close.assert_called_once()
-        release_lock.assert_called_once_with(
-            f"reporthub:cdc-ingestion:{self.source.pk}", "lock-token"
-        )
         self.assertIsNone(django_cache.get(f"reporthub:cdc-ingestion:{self.source.pk}"))
+
+    @patch("etl.tasks._release_cdc_ingestion_lock", wraps=_release_cdc_ingestion_lock)
+    @patch("etl.tasks.uuid4", return_value=SimpleNamespace(hex="lock-token"))
+    @patch("etl.tasks.clickhouse_connect.get_client")
+    @patch("etl.cdc._clickhouse_table_uuid", side_effect=["stage-uuid", "stage-uuid", ""])
+    def test_cutover_with_staging_uuid_but_no_command_marker_fails_closed(
+        self, table_uuid, get_client, make_uuid, release_lock,
+    ):
+        recovery = CdcTableRebuild.objects.create(
+            source_table=self.table,
+            generation=uuid4(),
+            connector_name="reporthub-source-table-rebuild",
+            topic_prefix="reporthub-source-table-rebuild",
+            notification_topic="reporthub-source-table-rebuild.notifications",
+            consumer_group="reporthub-source-table-rebuild-group",
+            staging_table="source_1__public_events__rebuild",
+            status=CdcTableRebuild.Status.CUTOVER_PENDING,
+            staging_uuid="stage-uuid",
+            active_uuid_before="old-uuid",
+            active_table_checked=True,
+        )
+        clickhouse_client = MagicMock()
+        clickhouse_client.query.return_value.result_rows = [["Atomic"]]
+        get_client.return_value = clickhouse_client
+
+        with self.assertRaisesMessage(RuntimeError, "Manual reconciliation is required"):
+            rebuild_cdc_table_task.apply(
+                args=[self.table.pk, recovery.pk], throw=True,
+            )
+
+        self.table.refresh_from_db()
+        recovery.refresh_from_db()
+        self.assertEqual(self.table.cdc_connector_name, "")
+        self.assertEqual(recovery.status, CdcTableRebuild.Status.CUTOVER_PENDING)
+        self.assertFalse(recovery.cutover_command_inflight)
+        self.assertIn("Manual reconciliation is required", recovery.last_error)
+        clickhouse_client.command.assert_not_called()
+        release_lock.assert_called_once_with(
+            f"reporthub:cdc-ingestion:{self.source.pk}", "lock-token",
+        )
+
+    def test_snapshot_batch_claim_is_single_owner_and_token_checked(self):
+        recovery = CdcTableRebuild.objects.create(
+            source_table=self.table,
+            connector_name="snapshot-batch-generation",
+            topic_prefix="snapshot-batch-generation",
+            notification_topic="snapshot-batch-generation.notifications",
+            consumer_group="snapshot-batch-generation-group",
+            staging_table="source_events_snapshot_batch",
+        )
+
+        batch_id = _claim_cdc_rebuild_snapshot_batch(recovery.pk)
+        self.assertTrue(batch_id)
+        recovery.refresh_from_db()
+        self.assertTrue(recovery.snapshot_batch_inflight)
+        self.assertEqual(recovery.snapshot_batch_id, batch_id)
+        self.assertIsNotNone(recovery.snapshot_batch_started_at)
+
+        with self.assertRaisesMessage(RuntimeError, "unresolved snapshot batch"):
+            _claim_cdc_rebuild_snapshot_batch(recovery.pk)
+        with self.assertRaisesMessage(RuntimeError, "ownership changed"):
+            _release_cdc_rebuild_snapshot_batch(recovery.pk, "stale-batch-id")
+
+        recovery.refresh_from_db()
+        self.assertTrue(recovery.snapshot_batch_inflight)
+        self.assertEqual(recovery.snapshot_batch_id, batch_id)
+        _release_cdc_rebuild_snapshot_batch(recovery.pk, batch_id)
+
+        recovery.refresh_from_db()
+        self.assertFalse(recovery.snapshot_batch_inflight)
+        self.assertEqual(recovery.snapshot_batch_id, "")
+        self.assertIsNone(recovery.snapshot_batch_started_at)
+        CdcTableRebuild.objects.filter(pk=recovery.pk).update(
+            cutover_command_inflight=True,
+            cutover_command_id="active-cutover",
+        )
+        with self.assertRaisesMessage(RuntimeError, "cutover command"):
+            _claim_cdc_rebuild_snapshot_batch(recovery.pk)
+
+    @patch("etl.tasks.clickhouse_connect.get_client")
+    def test_duplicate_snapshot_worker_does_not_fail_active_rebuild(self, get_client):
+        recovery = CdcTableRebuild.objects.create(
+            source_table=self.table,
+            connector_name="active-snapshot-generation",
+            topic_prefix="active-snapshot-generation",
+            notification_topic="active-snapshot-generation.notifications",
+            consumer_group="active-snapshot-generation-group",
+            staging_table="source_events_active_snapshot",
+            status=CdcTableRebuild.Status.SNAPSHOTTING,
+            snapshot_batch_inflight=True,
+            snapshot_batch_id="worker-owning-batch",
+        )
+
+        with self.assertRaisesMessage(RuntimeError, "unresolved snapshot batch"):
+            rebuild_cdc_table_task.apply(
+                args=[self.table.pk, recovery.pk], throw=True,
+            )
+
+        recovery.refresh_from_db()
+        self.assertEqual(recovery.status, CdcTableRebuild.Status.SNAPSHOTTING)
+        self.assertTrue(recovery.snapshot_batch_inflight)
+        self.assertEqual(recovery.snapshot_batch_id, "worker-owning-batch")
+        get_client.assert_not_called()
+
+    @patch("etl.cdc.consume_cdc_table_rebuild_batch", side_effect=RuntimeError("insert response lost"))
+    @patch("etl.cdc._required_field_names", return_value=["event_id", "value"])
+    @patch("etl.cdc._create_cdc_table")
+    @patch("etl.tasks.clickhouse_connect.get_client")
+    @patch("etl.cdc._clickhouse_table_uuid", return_value="old-uuid")
+    def test_snapshot_batch_failure_keeps_marker_and_blocks_retry(
+        self, table_uuid, get_client, create_table, required_fields, consume_batch,
+    ):
+        recovery = CdcTableRebuild.objects.create(
+            source_table=self.table,
+            connector_name="uncertain-snapshot-generation",
+            topic_prefix="uncertain-snapshot-generation",
+            notification_topic="uncertain-snapshot-generation.notifications",
+            consumer_group="uncertain-snapshot-generation-group",
+            staging_table="source_events_uncertain_snapshot",
+            status=CdcTableRebuild.Status.CUTOVER_PENDING,
+            staging_uuid="stage-uuid",
+            active_uuid_before="old-uuid",
+            active_table_checked=True,
+        )
+        clickhouse_client = MagicMock()
+        clickhouse_client.query.return_value.result_rows = [["Atomic"]]
+        get_client.return_value = clickhouse_client
+
+        with self.assertRaisesMessage(RuntimeError, "insert response lost"):
+            rebuild_cdc_table_task.apply(
+                args=[self.table.pk, recovery.pk], throw=True,
+            )
+
+        recovery.refresh_from_db()
+        self.assertEqual(recovery.status, CdcTableRebuild.Status.CUTOVER_PENDING)
+        self.assertTrue(recovery.snapshot_batch_inflight)
+        self.assertTrue(recovery.snapshot_batch_id)
+        self.assertIn("insert response lost", recovery.last_error)
+        self.assertIn("automatic retry is blocked", recovery.last_error)
+        clickhouse_client.command.assert_not_called()
+        self.assertEqual(consume_batch.call_count, 1)
+
+        with self.assertRaisesMessage(RuntimeError, "unresolved snapshot batch"):
+            rebuild_cdc_table_task.apply(
+                args=[self.table.pk, recovery.pk], throw=True,
+            )
+        self.assertEqual(get_client.call_count, 1)
+        self.assertEqual(consume_batch.call_count, 1)
+
+@override_settings(
+    CDC_EXTERNAL_OPERATION_TRACKING=True,
+    CACHES={"default": {"BACKEND": "django.core.cache.backends.locmem.LocMemCache"}},
+)
+class CdcSourceRebaselineTaskTests(TestCase):
+    def setUp(self):
+        fence = patch("etl.cdc_rebaseline_gate.require_deployment_fence")
+        fence.start()
+        self.addCleanup(fence.stop)
+        django_cache.clear()
+        self.source = SourceProfile.objects.create(
+            name="Source rebaseline task source",
+            db_type=DbChoice.POSTGRESQL,
+            host="localhost",
+            port=5432,
+            database_name="test_db",
+            username="test_user",
+            ingestion_mode=IngestionMode.CDC,
+        )
+        self.table = SourceTable.objects.create(
+            source=self.source,
+            schema_name="public",
+            table_name="events",
+            primary_key_fields=["id"],
+            cdc_managed=True,
+        )
+        self.second_table = SourceTable.objects.create(
+            source=self.source,
+            schema_name="public",
+            table_name="users",
+            primary_key_fields=["id"],
+            cdc_managed=True,
+        )
+
+    def create_run(self, *, status=CdcSourceRebaseline.Status.QUEUED, **kwargs):
+        values = {
+            "source": self.source,
+            "status": status,
+            "table_ids": [self.table.pk],
+            "task_id": str(uuid4()),
+        }
+        values.update(kwargs)
+        return CdcSourceRebaseline.objects.create(**values)
+
+    def run_task(self, run):
+        return rebaseline_cdc_source_task.apply(
+            args=[run.pk],
+            task_id=run.task_id,
+            throw=True,
+        ).get()
+
+    @patch.object(rebaseline_cdc_source_task, "apply_async", side_effect=SystemExit)
+    def test_interruption_after_reserving_continuation_leaves_running_record(self, dispatch):
+        run = self.create_run(status=CdcSourceRebaseline.Status.RUNNING)
+        original_task_id = run.task_id
+
+        with self.assertRaises(SystemExit):
+            _queue_cdc_source_rebaseline_step(run.pk)
+
+        run.refresh_from_db()
+        self.assertEqual(run.status, CdcSourceRebaseline.Status.RUNNING)
+        self.assertNotEqual(run.task_id, original_task_id)
+        self.assertEqual(run.task_id, dispatch.call_args.kwargs["task_id"])
+
+    @patch("etl.tasks.rebuild_cdc_table_task.apply_async", side_effect=SystemExit)
+    @patch.object(rebaseline_cdc_source_task, "apply_async")
+    def test_interruption_before_child_dispatch_leaves_reserved_child_and_poll(
+        self, queue_rebaseline, queue_rebuild,
+    ):
+        run = self.create_run()
+        original_task_id = run.task_id
+
+        with self.assertRaises(SystemExit):
+            self.run_task(run)
+
+        run.refresh_from_db()
+        self.assertEqual(run.status, CdcSourceRebaseline.Status.RUNNING)
+        self.assertNotEqual(run.task_id, original_task_id)
+        self.assertEqual(run.current_rebuild.source_table_id, self.table.pk)
+        self.assertEqual(run.current_rebuild.status, CdcTableRebuild.Status.SNAPSHOTTING)
+        queue_rebuild.assert_called_once()
+        queue_rebaseline.assert_not_called()
+
+    @patch("etl.tasks.rebuild_cdc_table_task.apply_async")
+    @patch.object(rebaseline_cdc_source_task, "apply_async")
+    def test_initial_step_drains_ingestion_then_queues_one_keyed_child(
+        self, queue_rebaseline, queue_rebuild,
+    ):
+        run = self.create_run()
+
+        self.run_task(run)
+
+        run.refresh_from_db()
+        self.assertEqual(run.status, CdcSourceRebaseline.Status.RUNNING)
+        self.assertTrue(run.legacy_ingestion_drained)
+        self.assertEqual(run.next_table_index, 0)
+        child = run.current_rebuild
+        self.assertIsNotNone(child)
+        self.assertEqual(child.source_table_id, self.table.pk)
+        queue_rebuild.assert_called_once_with(
+            args=[self.table.pk, child.pk, run.pk],
+            queue="queue_cdc",
+        )
+        queue_rebaseline.assert_called_once()
+        self.assertEqual(
+            queue_rebaseline.call_args.kwargs["args"],
+            [run.pk],
+        )
+        self.assertEqual(
+            queue_rebaseline.call_args.kwargs["task_id"],
+            run.task_id,
+        )
+
+    @patch("etl.tasks.rebuild_cdc_table_task.apply_async")
+    @patch.object(rebaseline_cdc_source_task, "apply_async")
+    def test_existing_external_operation_delays_rebaseline_start(
+        self, queue_rebaseline, queue_rebuild,
+    ):
+        run = self.create_run()
+        CdcSourceExternalOperation.objects.create(
+            source=self.source,
+            kind=CdcSourceExternalOperation.Kind.INGESTION,
+            task_id="still-running-ingestion",
+        )
+
+        self.run_task(run)
+
+        run.refresh_from_db()
+        self.assertEqual(run.status, CdcSourceRebaseline.Status.RUNNING)
+        self.assertFalse(run.legacy_ingestion_drained)
+        self.assertIsNone(run.current_rebuild)
+        queue_rebuild.assert_not_called()
+        queue_rebaseline.assert_called_once()
+
+    @patch("etl.tasks.rebuild_cdc_table_task.apply_async")
+    @patch.object(rebaseline_cdc_source_task, "apply_async")
+    def test_next_table_starts_only_after_child_succeeds(
+        self, queue_rebaseline, queue_rebuild,
+    ):
+        completed_child = create_cdc_table_rebuild_record(self.table)
+        completed_child.status = CdcTableRebuild.Status.SUCCEEDED
+        completed_child.save(update_fields=["status", "updated_at"])
+        run = self.create_run(
+            status=CdcSourceRebaseline.Status.RUNNING,
+            table_ids=[self.table.pk, self.second_table.pk],
+            next_table_index=0,
+            current_rebuild=completed_child,
+            legacy_ingestion_drained=True,
+        )
+
+        self.run_task(run)
+
+        run.refresh_from_db()
+        self.assertEqual(run.next_table_index, 1)
+        self.assertEqual(
+            run.current_rebuild.source_table_id,
+            self.second_table.pk,
+        )
+        queue_rebuild.assert_called_once_with(
+            args=[
+                self.second_table.pk,
+                run.current_rebuild_id,
+                run.pk,
+            ],
+            queue="queue_cdc",
+        )
+        queue_rebaseline.assert_called_once()
+
+    @patch("etl.tasks.rebuild_cdc_table_task.apply_async")
+    @patch.object(rebaseline_cdc_source_task, "apply_async")
+    def test_child_failure_stops_sequence(self, queue_rebaseline, queue_rebuild):
+        failed_child = create_cdc_table_rebuild_record(self.second_table)
+        failed_child.status = CdcTableRebuild.Status.FAILED
+        failed_child.last_error = "snapshot failed"
+        failed_child.save(update_fields=["status", "last_error", "updated_at"])
+        run = self.create_run(
+            status=CdcSourceRebaseline.Status.RUNNING,
+            table_ids=[self.table.pk, self.second_table.pk],
+            next_table_index=1,
+            current_rebuild=failed_child,
+            legacy_ingestion_drained=True,
+        )
+
+        self.run_task(run)
+
+        run.refresh_from_db()
+        self.assertEqual(run.status, CdcSourceRebaseline.Status.BLOCKED)
+        self.assertEqual(run.next_table_index, 1)
+        self.assertEqual(run.last_error, "snapshot failed")
+        self.assertIsNotNone(run.completed_at)
+        queue_rebuild.assert_not_called()
+        queue_rebaseline.assert_not_called()
+
+    @patch("etl.tasks.rebuild_cdc_table_task.apply_async")
+    @patch.object(rebaseline_cdc_source_task, "apply_async")
+    def test_child_dispatch_failure_blocks_without_rewriting_child(
+        self, queue_rebaseline, queue_rebuild,
+    ):
+        run = self.create_run()
+
+        def accepted_before_response_loss(*args, **kwargs):
+            child = CdcTableRebuild.objects.get(pk=kwargs["args"][1])
+            child.status = CdcTableRebuild.Status.CUTOVER_PENDING
+            child.cutover_command_inflight = True
+            child.cutover_command_id = "already-executing"
+            child.save(update_fields=[
+                "status", "cutover_command_inflight", "cutover_command_id",
+            ])
+            raise RuntimeError("broker response lost")
+
+        queue_rebuild.side_effect = accepted_before_response_loss
+
+        self.run_task(run)
+
+        run.refresh_from_db()
+        self.assertEqual(run.status, CdcSourceRebaseline.Status.BLOCKED)
+        self.assertEqual(run.next_table_index, 0)
+        self.assertEqual(
+            run.current_rebuild.status, CdcTableRebuild.Status.CUTOVER_PENDING,
+        )
+        self.assertTrue(run.current_rebuild.cutover_command_inflight)
+        self.assertEqual(run.current_rebuild.cutover_command_id, "already-executing")
+        self.assertIn("uncertain", run.last_error)
+        queue_rebaseline.assert_not_called()
+        queue_rebuild.reset_mock()
+        self.run_task(run)
+        queue_rebuild.assert_not_called()
+        queue_rebaseline.assert_not_called()
+
+    @patch("etl.tasks.rebuild_cdc_table_task.apply_async")
+    @patch.object(rebaseline_cdc_source_task, "apply_async")
+    def test_unresolved_child_cutover_is_polled_without_advancing(
+        self, queue_rebaseline, queue_rebuild,
+    ):
+        child = create_cdc_table_rebuild_record(self.table)
+        child.status = CdcTableRebuild.Status.CUTOVER_PENDING
+        child.cutover_command_inflight = True
+        child.cutover_command_id = "unresolved-query"
+        child.save(update_fields=[
+            "status",
+            "cutover_command_inflight",
+            "cutover_command_id",
+            "updated_at",
+        ])
+        run = self.create_run(
+            status=CdcSourceRebaseline.Status.RUNNING,
+            table_ids=[self.table.pk, self.second_table.pk],
+            current_rebuild=child,
+            legacy_ingestion_drained=True,
+        )
+
+        self.run_task(run)
+
+        run.refresh_from_db()
+        self.assertEqual(run.status, CdcSourceRebaseline.Status.RUNNING)
+        self.assertEqual(run.next_table_index, 0)
+        self.assertEqual(run.current_rebuild_id, child.pk)
+        queue_rebuild.assert_not_called()
+        queue_rebaseline.assert_called_once()
+
+    @override_settings(CDC_EXTERNAL_OPERATION_TRACKING=False)
+    @patch("etl.tasks.rebuild_cdc_table_task.apply_async")
+    @patch.object(rebaseline_cdc_source_task, "apply_async")
+    def test_tracking_disabled_blocks_rebaseline(self, queue_rebaseline, queue_rebuild):
+        run = self.create_run()
+
+        self.run_task(run)
+
+        run.refresh_from_db()
+        self.assertEqual(run.status, CdcSourceRebaseline.Status.BLOCKED)
+        self.assertIn("requires CDC_EXTERNAL_OPERATION_TRACKING", run.last_error)
+        queue_rebuild.assert_not_called()
+        queue_rebaseline.assert_not_called()
+
+
+@override_settings(
+    CDC_EXTERNAL_OPERATION_TRACKING=True,
+    CACHES={"default": {"BACKEND": "django.core.cache.backends.locmem.LocMemCache"}},
+)
+class CdcSourceRebaselineDeploymentGateTaskTests(TestCase):
+    def setUp(self):
+        self.source = SourceProfile.objects.create(
+            name="Rebaseline gated task source", db_type=DbChoice.POSTGRESQL,
+            host="localhost", port=5432, database_name="test_db",
+            username="test_user", ingestion_mode=IngestionMode.CDC,
+        )
+        self.table = SourceTable.objects.create(
+            source=self.source, schema_name="public", table_name="events",
+            primary_key_fields=["id"], cdc_managed=True,
+        )
+
+    @patch("etl.tasks.rebuild_cdc_table_task.apply_async")
+    @patch.object(rebaseline_cdc_source_task, "apply_async")
+    def test_coordinator_blocks_queued_and_running_runs(self, queue_poll, queue_child):
+        run = CdcSourceRebaseline.objects.create(
+            source=self.source, status=CdcSourceRebaseline.Status.QUEUED,
+            table_ids=[self.table.pk], task_id=str(uuid4()),
+        )
+        for status in (CdcSourceRebaseline.Status.QUEUED, CdcSourceRebaseline.Status.RUNNING):
+            with self.subTest(status=status):
+                run.status = status
+                run.save(update_fields=["status"])
+                rebaseline_cdc_source_task.apply(
+                    args=[run.pk], task_id=run.task_id, throw=True,
+                ).get()
+                run.refresh_from_db()
+                self.assertEqual(run.status, CdcSourceRebaseline.Status.BLOCKED)
+                self.assertIn("deployment fencing", run.last_error)
+                self.assertIsNone(run.current_rebuild)
+        queue_child.assert_not_called()
+        queue_poll.assert_not_called()
+
+    @patch("etl.tasks._rebuild_cdc_table")
+    def test_queued_child_is_rejected_and_blocks_its_run(self, execute_child):
+        child = create_cdc_table_rebuild_record(self.table)
+        run = CdcSourceRebaseline.objects.create(
+            source=self.source, status=CdcSourceRebaseline.Status.RUNNING,
+            current_rebuild=child, table_ids=[self.table.pk], task_id=str(uuid4()),
+        )
+
+        for tracking in (True, False):
+            with self.subTest(tracking=tracking), self.settings(CDC_EXTERNAL_OPERATION_TRACKING=tracking):
+                run.status = CdcSourceRebaseline.Status.RUNNING
+                run.save(update_fields=["status"])
+                with self.assertRaisesRegex(RuntimeError, "deployment fencing"):
+                    rebuild_cdc_table_task.apply(
+                        args=[self.table.pk, child.pk, run.pk], throw=True,
+                    ).get()
+                run.refresh_from_db()
+                child.refresh_from_db()
+                self.assertEqual(run.status, CdcSourceRebaseline.Status.BLOCKED)
+                self.assertEqual(child.status, CdcTableRebuild.Status.SNAPSHOTTING)
+                self.assertFalse(CdcSourceExternalOperation.objects.filter(source=self.source).exists())
+        execute_child.assert_not_called()
+
+    @patch("etl.tasks.rebuild_cdc_table_task.apply_async")
+    def test_stale_coordinator_does_not_change_live_run(self, queue_child):
+        run = CdcSourceRebaseline.objects.create(
+            source=self.source, status=CdcSourceRebaseline.Status.RUNNING,
+            table_ids=[self.table.pk], task_id=str(uuid4()),
+        )
+
+        result = rebaseline_cdc_source_task.apply(
+            args=[run.pk], task_id=str(uuid4()), throw=True,
+        ).get()
+
+        run.refresh_from_db()
+        self.assertIn("stale", result)
+        self.assertEqual(run.status, CdcSourceRebaseline.Status.RUNNING)
+        queue_child.assert_not_called()
+
+    @override_settings(CDC_EXTERNAL_OPERATION_TRACKING=False)
+    @patch("etl.tasks.clickhouse_connect.get_client")
+    def test_untracked_independent_rebuild_cannot_bypass_active_rebaseline(self, get_client):
+        run = CdcSourceRebaseline.objects.create(
+            source=self.source, status=CdcSourceRebaseline.Status.QUEUED,
+            table_ids=[self.table.pk], task_id=str(uuid4()),
+        )
+        for status in (
+            CdcSourceRebaseline.Status.QUEUED,
+            CdcSourceRebaseline.Status.RUNNING,
+            CdcSourceRebaseline.Status.BLOCKED,
+        ):
+            with self.subTest(status=status):
+                run.status = status
+                run.save(update_fields=["status"])
+                with self.assertRaisesRegex(RuntimeError, "independent table rebuilds are blocked"):
+                    rebuild_cdc_table_task.apply(args=[self.table.pk], throw=True).get()
+                self.assertFalse(CdcTableRebuild.objects.filter(source_table=self.table).exists())
+        get_client.assert_not_called()
+
+    @patch("etl.tasks._rebuild_cdc_table")
+    def test_stale_child_does_not_block_unrelated_current_child(self, execute_child):
+        old_child = create_cdc_table_rebuild_record(self.table)
+        old_child.status = CdcTableRebuild.Status.FAILED
+        old_child.save(update_fields=["status"])
+        current_child = create_cdc_table_rebuild_record(self.table)
+        run = CdcSourceRebaseline.objects.create(
+            source=self.source, status=CdcSourceRebaseline.Status.RUNNING,
+            current_rebuild=current_child, table_ids=[self.table.pk], task_id=str(uuid4()),
+        )
+
+        with self.assertRaisesRegex(RuntimeError, "deployment fencing"):
+            rebuild_cdc_table_task.apply(
+                args=[self.table.pk, old_child.pk, run.pk], throw=True,
+            ).get()
+
+        run.refresh_from_db()
+        self.assertEqual(run.status, CdcSourceRebaseline.Status.RUNNING)
+        self.assertEqual(run.current_rebuild_id, current_child.pk)
+        execute_child.assert_not_called()
 
 
 class BackfillDispatchTests(TestCase):

@@ -381,6 +381,28 @@ class HelpTests(TestCase):
         self.assertContains(page, "Retry a supported dead-letter task")
         self.assertContains(page, "Resend a failed report file delivery")
 
+    def test_account_archive_guide_requires_account_view_and_management_permissions(self):
+        self.client.force_login(self.control_user)
+        self.grant_control("view_accounts")
+        self.assertNotContains(
+            self.client.get(self.control_url),
+            "Archive or restore a Control Plane account",
+        )
+
+        self.grant_control("manage_accounts")
+        page = self.client.get(self.control_url)
+        self.assertContains(page, "Archive or restore a Control Plane account")
+        self.assertContains(page, "restored account remains inactive")
+        self.assertContains(page, reverse("control_plane:account_list"))
+
+        ControlPlaneProfilePermission.objects.filter(
+            profile=self.control_profile, permission_id="view_accounts",
+        ).delete()
+        self.assertNotContains(
+            self.client.get(self.control_url),
+            "Archive or restore a Control Plane account",
+        )
+
     @patch("help_center.guides.generate_text")
     def test_ai_catalog_includes_all_authorized_guide_summaries_without_steps(self, generate):
         generate.return_value = json.dumps({"guide_ids": ["operations-widgets"]})

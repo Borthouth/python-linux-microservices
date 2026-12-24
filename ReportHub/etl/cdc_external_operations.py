@@ -5,11 +5,13 @@ from django.db import connection, transaction
 
 from control_plane.models import (
     CdcSourceExternalOperation,
+    CdcSourceRebaseline,
     CdcToBatchTransition,
     DbChoice,
     IngestionMode,
     SourceProfile,
 )
+from etl import cdc_rebaseline_gate
 
 
 class CdcExternalOperationCutoverPending(RuntimeError):
@@ -21,7 +23,9 @@ def _require_source_row_locks():
         raise RuntimeError("CDC external operation coordination requires row locks.")
 
 
-def _begin_cdc_external_operation(source_pk, kind, task_id=""):
+def _begin_cdc_external_operation(
+    source_pk, kind, task_id="", *, source_rebaseline_pk=None,
+):
     """Commit a source-scoped record before starting any external work."""
     if kind not in CdcSourceExternalOperation.Kind.values:
         raise ValueError("Invalid CDC external operation kind.")
@@ -42,6 +46,24 @@ def _begin_cdc_external_operation(source_pk, kind, task_id=""):
             raise CdcExternalOperationCutoverPending(
                 "CDC-to-batch cutover is pending for this source."
             )
+        rebaseline = CdcSourceRebaseline.objects.filter(
+            source=source,
+            status__in=[
+                CdcSourceRebaseline.Status.QUEUED,
+                CdcSourceRebaseline.Status.RUNNING,
+                CdcSourceRebaseline.Status.BLOCKED,
+            ],
+        ).first()
+        if rebaseline and not (
+            kind == CdcSourceExternalOperation.Kind.REBUILD
+            and source_rebaseline_pk == rebaseline.pk
+            and rebaseline.status == CdcSourceRebaseline.Status.RUNNING
+        ):
+            raise CdcExternalOperationCutoverPending(
+                "A source-wide CDC rebaseline is active for this source."
+            )
+        if source_rebaseline_pk is not None:
+            cdc_rebaseline_gate.require_deployment_fence()
         return CdcSourceExternalOperation.objects.create(
             source=source, kind=kind, task_id=task_id
         )
@@ -59,12 +81,21 @@ def _complete_cdc_external_operation(source_pk, operation_pk):
 
 
 @contextmanager
-def _track_cdc_external_operation(source_pk, kind, task_id=""):
+def _track_cdc_external_operation(
+    source_pk, kind, task_id="", *, source_rebaseline_pk=None,
+):
     """Keep the record if execution fails or its completion cannot be saved."""
+    if source_rebaseline_pk is not None:
+        cdc_rebaseline_gate.require_deployment_fence()
     if not getattr(settings, "CDC_EXTERNAL_OPERATION_TRACKING", False):
         yield
         return
-    operation = _begin_cdc_external_operation(source_pk, kind, task_id)
+    operation = _begin_cdc_external_operation(
+        source_pk,
+        kind,
+        task_id,
+        source_rebaseline_pk=source_rebaseline_pk,
+    )
     yield
     _complete_cdc_external_operation(source_pk, operation.pk)
 

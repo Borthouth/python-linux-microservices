@@ -17,5 +17,6 @@ urlpatterns = [
     path('ajax/load-related-tables/', views.ajax_load_related_tables, name='ajax_load_related_tables'),
     path('ajax/load-fields/', views.ajax_load_table_fields, name='ajax_load_table_fields'),
     path('ajax/ai-design/', views.ai_report_design, name='ai_report_design'),
+    path('ajax/chart-preview/', views.chart_preview, name='chart_preview'),
     path('<uuid:pk>/status/', views.report_status, name='report_status'),
 ]

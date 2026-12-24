@@ -17,6 +17,7 @@ usage() {
     echo "  --stop      Stop the test database containers without removing them or their volumes."
     echo "  --reset     Remove old containers and volumes, then start clean."
     echo "  --mongo-cdc-only  Start and initialize only the MongoDB CDC test fixture."
+    echo "  --reload-bacs --confirm-reload-bacs  Replace BACS data from its original dump."
     exit 0
 }
 
@@ -76,6 +77,8 @@ ACTION=start
 ACTION_SELECTED=false
 RESET_VOLUMES=false
 MONGO_CDC_ONLY=false
+RELOAD_BACS=false
+CONFIRM_RELOAD_BACS=false
 for arg in "$@"; do
     case "$arg" in
         --start)
@@ -96,10 +99,26 @@ for arg in "$@"; do
             ;;
         --reset|--rebuild) RESET_VOLUMES=true ;;
         --mongo-cdc-only) MONGO_CDC_ONLY=true ;;
+        --reload-bacs) RELOAD_BACS=true ;;
+        --confirm-reload-bacs) CONFIRM_RELOAD_BACS=true ;;
         --help|-h) usage ;;
         *) echo "Unknown option: $arg"; exit 1 ;;
     esac
 done
+
+if [ "$RELOAD_BACS" = true ]; then
+    if [ "$ACTION_SELECTED" = true ] || [ "$RESET_VOLUMES" = true ] || \
+            [ "$MONGO_CDC_ONLY" = true ] || [ "$CONFIRM_RELOAD_BACS" != true ]; then
+        echo "BACS reload requires --reload-bacs --confirm-reload-bacs with no other actions." >&2
+        exit 1
+    fi
+    bash "$SCRIPT_DIR/start_test_bacs.sh" reload --confirm-reload
+    exit 0
+fi
+if [ "$CONFIRM_RELOAD_BACS" = true ]; then
+    echo "--confirm-reload-bacs requires --reload-bacs." >&2
+    exit 1
+fi
 
 if [ "$MONGO_CDC_ONLY" = true ]; then
     if [ "$ACTION" != start ] || [ "$RESET_VOLUMES" = true ]; then
@@ -122,6 +141,7 @@ if [ "$ACTION" = stop ]; then
         exit 1
     fi
     echo "🛑 Stopping ReportHub test databases..."
+    bash "$SCRIPT_DIR/start_test_bacs.sh" stop
     docker compose -f "$COMPOSE_FILE" stop
     echo "✅ Test database containers stopped; their containers and volumes are preserved."
     exit 0
@@ -275,6 +295,10 @@ EOF
 fi
 
 if [ "$RESET_VOLUMES" = true ]; then
+    if docker inspect reporthub-bacs-import-lock >/dev/null 2>&1; then
+        echo "BACS import is in progress or requires inspection; reset refused." >&2
+        exit 1
+    fi
     echo "🧹 Resetting volumes (--reset flag detected)..."
     docker compose -f "$COMPOSE_FILE" down -v
 fi
@@ -465,6 +489,8 @@ SELECT COUNT(*) FROM invoices;
 EXIT
 SQL
 echo "   ✅ Oracle is ready with app_user and seed data."
+
+bash "$SCRIPT_DIR/start_test_bacs.sh" start
 
 echo ""
 echo "✅ All test databases are up, running, and fully populated automatically!"

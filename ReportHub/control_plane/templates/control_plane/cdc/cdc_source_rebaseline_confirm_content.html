@@ -1,0 +1,37 @@
+<div class="max-w-3xl mx-auto px-6 py-8">
+    <div class="bg-slate-900 border border-slate-800 rounded-2xl p-6 shadow-xl space-y-5">
+        <div>
+            <h1 class="text-2xl font-extrabold tracking-tight text-white">Confirm source-wide CDC rebaseline</h1>
+            <p class="text-slate-400 text-sm mt-2">
+                Source <strong class="text-white">{{ source.name }}</strong>
+                <span class="text-slate-500">({{ source.get_db_type_display }} — {{ source.database_name }})</span>
+            </p>
+        </div>
+
+        <div class="rounded-lg border border-amber-500/30 bg-amber-500/10 px-4 py-3 text-sm text-amber-200">
+            This queues sequential rebaseline for CDC-managed relational tables with discovered primary keys.
+            Keyless tables remain on the batch path. Normal CDC ingestion stays paused until the run completes;
+            old CDC resources are retained.
+        </div>
+
+        <div class="rounded-lg border border-slate-700 bg-slate-950/60 px-4 py-3 text-sm text-slate-300">
+            Run this only during a maintenance window. Before submitting, drain legacy CDC work and verify there are
+            no active, reserved, or scheduled CDC tasks that could still use old worker code.
+        </div>
+
+        <form method="post" action="{% url 'control_plane:cdc_rebuild_source_rebaseline' source.pk %}" class="flex flex-wrap items-center gap-3">
+            {% csrf_token %}
+            <input type="hidden" name="confirm" value="yes">
+            <label class="basis-full flex items-start gap-2 text-sm text-slate-300">
+                <input type="checkbox" name="workers_drained" value="yes" required class="mt-1">
+                <span>I verified the CDC worker drain and maintenance-window prerequisites.</span>
+            </label>
+            <button type="submit" class="px-4 py-2 rounded-lg bg-amber-600 hover:bg-amber-500 text-white text-sm font-medium">
+                Queue source-wide rebaseline
+            </button>
+            <a href="{{ cancel_url }}" class="px-4 py-2 rounded-lg border border-slate-700 text-slate-300 hover:bg-slate-800 text-sm">
+                Cancel
+            </a>
+        </form>
+    </div>
+</div>

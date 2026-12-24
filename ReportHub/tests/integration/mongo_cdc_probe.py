@@ -946,6 +946,84 @@ def main():
                 wait_for("relational rebuild retention rejection", reject_relational_rebuild_gap)
                 create_table.assert_not_called()
 
+            # Expire the actual snapshot checkpoint while keeping the consumer
+            # offsets inside retention, so only checkpoint validation can reject it.
+            checkpoint = snapshot_rebuild.snapshot_end_offsets["0"]
+            data_partition = TopicPartition(snapshot_topic, 0)
+            notification_partition = TopicPartition(notification_topic, 0)
+            admin = KafkaAdminClient(bootstrap_servers=["kafka:9092"])
+            try:
+                admin.delete_records({data_partition: checkpoint + 1})
+            finally:
+                admin.close()
+
+            for db_type in (DbChoice.POSTGRESQL, DbChoice.MONGODB):
+                group = f"{connector_name}-expired-publication-{db_type}"
+                observer = KafkaConsumer(
+                    bootstrap_servers=["kafka:9092"], group_id=group,
+                    enable_auto_commit=False,
+                )
+                try:
+                    partitions = [data_partition, notification_partition]
+
+                    def current_bounds():
+                        beginning = observer.beginning_offsets(partitions)
+                        end = observer.end_offsets(partitions)
+                        if beginning[data_partition] <= checkpoint:
+                            return False
+                        assert beginning[data_partition] <= end[data_partition]
+                        return beginning, end
+
+                    beginning, end = wait_for("expired publication checkpoint", current_bounds)
+                    observer.assign(partitions)
+                    observer.commit({
+                        partition: OffsetAndMetadata(end[partition], "")
+                        for partition in partitions
+                    })
+                    before = {partition: observer.committed(partition) for partition in partitions}
+                    assert all(
+                        beginning[partition] <= before[partition] <= end[partition]
+                        for partition in partitions
+                    )
+                    recovery = SimpleNamespace(
+                        pk=snapshot_rebuild.pk, topic_prefix=connector_name,
+                        connector_name=connector_name, notification_topic=notification_topic,
+                        consumer_group=group, staging_table=snapshot_rebuild.staging_table,
+                        snapshot_end_offsets=snapshot_rebuild.snapshot_end_offsets,
+                        snapshot_start_offset=snapshot_rebuild.snapshot_start_offset,
+                        snapshot_last_offset=snapshot_rebuild.snapshot_last_offset,
+                        snapshot_completed=True, status="CUTOVER_PENDING",
+                        Status=SimpleNamespace(
+                            SNAPSHOTTING="SNAPSHOTTING", CUTOVER_PENDING="CUTOVER_PENDING",
+                        ),
+                    )
+                    recording = RecordingInsert()
+                    with patch.object(profile, "db_type", db_type), \
+                            patch("etl.cdc._create_cdc_table") as create_table:
+                        def reject_expired_publication_checkpoint():
+                            try:
+                                consume_cdc_table_rebuild_batch(
+                                    recovery, profile, snapshot_table, recording, 10,
+                                )
+                            except RuntimeError as error:
+                                if "did not receive a partition assignment" in str(error):
+                                    return False
+                                if "CDC rebuild checkpoint" not in str(error) or \
+                                        "outside Kafka retention" not in str(error):
+                                    raise
+                                return True
+                            raise AssertionError("A rebuild accepted an expired publication checkpoint")
+
+                        wait_for("expired publication checkpoint rejection", reject_expired_publication_checkpoint)
+                        create_table.assert_not_called()
+                    assert not recording.inserted
+                    assert {
+                        partition: observer.committed(partition) for partition in partitions
+                    } == before
+                finally:
+                    observer.close()
+            print("EXPIRED_PUBLICATION_CHECKPOINT_PASSED", flush=True)
+
             partition_prefix = f"{connector_name}-partition-change"
             partition_group = f"{partition_prefix}-group"
             with patch.object(profile, "db_type", DbChoice.POSTGRESQL), \

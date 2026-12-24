@@ -34,7 +34,7 @@ for the current worktree.
   Users with email-audit permission can view the five latest audit records on the dashboard and toggle the widget under **Customize Widgets**; the widget links to the full audit page.
 - **Asynchronous UI Status & Toast Notification Architecture:** Database connection testing uses HTMX polling (`every 2s` while running), backed by CSP-compliant event-driven (`htmx:afterSwap`) floating toast notifications and robust fallback UI states ("Ready", "Running...", "Failed"). Polling stops when the test succeeds or fails.
 - **Dynamic Warehouse Provisioning:** Rather than hardcoding models, ReportHub inspects source databases (`information_schema` / catalog views), allows selective field mapping via an interactive master-detail UI, and provisions analytical tables with source namespacing and logical foreign-key metadata.
-- **Multi-Source Ingestion:** ClickHouse table names include the source ID for source identification. Reports can join directly related tables within one source; cross-source linking and reporting are planned, not implemented.
+- **Multi-Source Ingestion:** ClickHouse table names include the source ID for source identification. Reports can join tables up to two foreign-key relationships away within one source; cross-source linking and reporting are planned, not implemented.
 - **Security & Access Configuration:**
   1. *Source Access Assignments:* Source-scoped roles are granted through shared profiles.
   2. *Role-Based Access Control (RBAC):* Viewer, Analyst/Builder, and System Admin roles apply to profile source grants. Django staff/superuser flags are not runtime application permission overrides.
@@ -1079,10 +1079,20 @@ test-only Celery task to exercise the consumer. It also checks that the normal
 MongoDB CDC ingestion task remains blocked. The probe covers rebuild-stage
 mapping, partition and schema checks, connector pause/resume, and a separate
 single-member MongoDB outage with writes before and after the pause. It does
-not establish production-worker recovery, replica failover, checkpoint ordering
-or oplog-retention recovery. A test-only worker crash is followed by manual
-resubmission, not automatic retry.
+also checks that both rebuild consumer branches reject an expired publication
+checkpoint with current group offsets; the relational branch uses a MongoDB
+snapshot topic, not a relational connector. It does not establish safety
+against retention races, production-worker recovery, replica failover,
+checkpoint ordering or oplog-retention recovery. A test-only worker crash is
+followed by manual resubmission, not automatic retry.
 MongoDB CDC remains disabled.
+
+An additional disposable PostgreSQL/Debezium probe verifies an expired
+publication checkpoint against a real relational snapshot and Kafka broker:
+`REPORTHUB_POSTGRES_CDC_EXPIRED_CHECKPOINT_TEST=1 python3 -m unittest -v tests.infrastructure.test_postgres_cdc_expired_checkpoint`.
+It creates an isolated stack without published ports and requires cached
+images and an existing ReportHub app container. It does not prove safety
+against concurrent retention or enable cutover.
 
 ### Starting and stopping test databases
 ```bash
@@ -1103,6 +1113,32 @@ MongoDB CDC remains disabled.
 The reset option also deletes test SFTP uploads and host keys. Previously saved
 SFTP destination fingerprints will need to be updated from the new trusted
 server fingerprint after a reset.
+
+### Local BACS fixture
+
+The optional MySQL 8.4.11 BACS fixture uses the private original dump at
+`~/.local/share/reporthub/bacs-imports/bacsactive.sql.gz`. Its checksum,
+credentials and import logs stay in that directory, outside Git. Set
+`BACS_TEST_DIR` if it is stored elsewhere. The fixture has no host-published
+port; ReportHub connects over the shared Docker network at
+`bacs-mysql-test:3306` with a read-only account. The separate external
+`reporthub_bacs_mysql_data` volume persists across normal test resets.
+
+The normal start script starts an already initialized BACS fixture; it does
+not automatically import an absent or incomplete fixture. To replace its data
+with the original dump, first safely stop ReportHub and all its workers, then
+run:
+
+```bash
+./tests/start_test_dbs.sh --reload-bacs --confirm-reload-bacs
+```
+
+**Reload deletes BACS changes.** It checks the original dump's checksum and
+refuses to proceed while ReportHub or its workers are running. A failed
+reload requires manual investigation of the private logs and fixture state;
+do not automatically reconnect or re-import an incomplete fixture. The reload
+path has mocked safety tests but has not been exercised against the live
+fixture.
 
 ### Persistent test SFTP server
 
@@ -1400,13 +1436,53 @@ The **CDC Table Rebuilds** page in the Control Plane requires `view_cdc` and lis
 
 The warehouse field selections saved in **Warehouse Mapping** control the ClickHouse columns. Batch-mode sources and CDC-mode relational tables without a discovered primary key use scheduled bounded full refreshes. Full-refresh backfills are rejected for CDC sources containing a primary-key table: replacing a CDC table while changes continue would require a coordinated Debezium snapshot and offset barrier to avoid losing updates. New columns are added to CDC-managed warehouse tables, but existing rows are not repopulated; use a coordinated Debezium snapshot before relying on newly selected fields for historical data.
 
+For batch ingestion, deselecting every field excludes that table; a full refresh
+removes its existing ClickHouse table. Tables with selected fields also retain
+fields required by discovered relationships and saved reports. Tables without
+saved warehouse mappings continue to use their existing default selections.
+
 Potential future alternatives to full refresh include explicitly configured append-only ID watermarks and database-specific row-version tracking. These need safeguards for transaction ordering, retries, updates, and deletes; choosing a numeric column alone is not sufficient. See [ROADMAP.md](./ROADMAP.md) for the planned strategy and cross-source reporting work.
+
+## Report relationships
+
+In the report builder, select a related table to show its fields and any
+outgoing foreign-key relationships to a second table. Select fields from either
+table and use Grouped Summary for COUNT, SUM, AVG, MIN or MAX. Joins are LEFT
+JOINs. Joins can multiply rows and affect aggregates, especially with reverse
+relationships or duplicate keys; review the path and results. Second-hop
+self-joins and cycles, deeper paths and cross-source relationships are not
+supported. Re-run ingestion after selecting
+new fields or joins; CDC fields require a coordinated snapshot for historical
+data.
+
+## Chart preview
+
+Report managers with access to the selected source can preview an unsaved PDF
+or Excel chart in the builder. The preview uses the same query builder and chart
+transformation as exports, but does not save the report, create an execution,
+or deliver an artifact. It reads at most 500 unordered result rows or groups;
+the chart is not necessarily representative and its totals are not full-report
+totals. Grouping and joins may still require substantial work before the limit:
+the query also requests ClickHouse read, memory, result-size and execution-time
+limits and fails rather than returning a partial result when limits are hit.
+Filters are not implemented by the current report query builder, so previews
+of reports with saved filters are refused rather than silently ignoring them.
+Report cutover coordination is used; an uncertain query failure can leave an
+external-operation record for an administrator to investigate.
+
+The preview's chart-type and aggregation recommendations are deterministic and
+do not use AI. In particular, chart COUNT counts non-null result rows, not
+the sum of an already aggregated COUNT or SUM. Existing local AI report design
+remains optional and independent of preview.
 
 ## 🤖 Local AI Report Design
 
 The report form can use Ollama to draft a report configuration from a natural-language request and the selected source's introspected table, field, and direct foreign-key metadata. A prompt can request Tabular Detail or Grouped Summary, choose fields and labels, assign supported aggregates, and configure summary totals. The model returns a constrained JSON design; ReportHub validates it and its existing query builder generates ClickHouse SQL. Source row data and arbitrary SQL are not sent to or accepted from the model.
 
-The AI draft currently does not configure charts, export format, sorting, email distribution, or AI-summary inclusion; configure those separately in the form. A requested sort order in the AI prompt is not applied.
+The AI draft currently selects direct relationships only; add second-hop
+relationships manually. It does not configure charts, export format, sorting,
+email distribution, or AI-summary inclusion; configure those separately in the
+form. A requested sort order in the AI prompt is not applied.
 
 PDF, Excel, and JSON reports can optionally include an AI-generated summary based on aggregate statistics calculated from the report result rows; individual source row values are not sent to Ollama. For Grouped Summary reports, those statistics describe the grouped output, not the underlying source records. Excel places the summary near the top of the Report sheet with a blank row above and below it, and JSON includes it as a top-level `ai_summary` property. If a PDF is truncated, the summary is limited to the rows included in that PDF. Enable **Include AI summary** while creating or editing a report configured for PDF, Excel, or JSON export.
 

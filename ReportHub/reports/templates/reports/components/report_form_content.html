@@ -13,7 +13,7 @@
     </div>
 
     <div class="bg-slate-900 border border-slate-800 rounded-2xl p-6 shadow-xl">
-        <form method="post" class="space-y-6" x-data="reportBuilder()">
+        <form method="post" class="space-y-6" x-data="reportBuilder()" data-report-id="{{ report.pk|default:'' }}" data-preview-url="{% url 'reports:chart_preview' %}">
             {% csrf_token %}
             <input type="hidden" name="is_active" value="{{ form.instance.is_active|yesno:'true,false' }}">
 
@@ -75,7 +75,7 @@
                     <div>
                         <button type="button"
                                 @click="generateReportDesign()"
-                                :disabled="aiLoading"
+                                :disabled="aiLoading || metadataLoading || metadataError"
                                 class="inline-flex items-center justify-center rounded-lg bg-indigo-600 px-4 py-2 text-xs font-semibold text-white transition hover:bg-indigo-500 disabled:cursor-wait disabled:opacity-60">
                             <span x-text="aiLoading ? 'Generating draft...' : 'Generate report draft'"></span>
                         </button>
@@ -116,8 +116,17 @@
                 </div>
                 <p class="text-xs text-slate-500"
                    x-text="reportType === 'tabular'
-                       ? 'Each result row represents one source record.'
+                       ? 'Detail rows reflect the selected records and joins.'
                        : 'Grouped Summary calculates selected aggregates for each combination of unaggregated columns. If every column has an aggregate, the report returns one overall summary row.'"></p>
+                <p class="text-xs text-amber-400">Joins can multiply base rows and affect SUM, COUNT, and other aggregates, especially with reverse relationships or duplicate keys.</p>
+
+                <div x-show="metadataError" x-cloak role="alert" class="rounded-xl border border-red-500/30 bg-red-500/10 p-3 text-xs text-red-300">
+                    <span x-text="metadataError"></span>
+                    <button type="button" x-show="activeTableId" @click="loadColumns(activeTableId)" class="ml-2 underline">Retry</button>
+                </div>
+                <div x-show="!metadataLoading && !metadataError && hasInvalidRelationships" x-cloak role="alert" class="rounded-xl border border-red-500/30 bg-red-500/10 p-3 text-xs text-red-300">
+                    A saved relationship or its parent is no longer available. Restore the metadata before saving.
+                </div>
 
                 <template x-if="hasInvalidColumns">
                     <div class="bg-red-500/10 border border-red-500/30 rounded-xl p-3.5 flex items-start gap-3 text-red-300 text-xs">
@@ -140,16 +149,16 @@
 
                 <div x-show="relatedTables.length > 0" class="rounded-xl border border-slate-800 bg-slate-900/50 p-4">
                     <h3 class="text-xs font-bold uppercase tracking-wider text-slate-300">Related Tables</h3>
-                    <p class="mt-1 text-xs text-slate-500">Add tables connected directly to the base table by a foreign key.</p>
+                    <p class="mt-1 text-xs text-slate-500">Select a direct relationship to reveal its outgoing foreign-key relationships (up to two hops).</p>
                     <div class="mt-3 flex flex-wrap gap-2">
-                        <template x-for="table in relatedTables" :key="table.key">
+                        <template x-for="table in visibleRelatedTables" :key="table.key">
                             <label class="inline-flex cursor-pointer items-center gap-2 rounded-lg border border-slate-700 px-3 py-2 text-xs text-slate-300 hover:border-indigo-500/50">
                                 <input type="checkbox"
                                        :checked="selectedRelationships.includes(table.key)"
                                        @change="toggleRelationship(table)"
                                        class="rounded border-slate-700 bg-slate-950 text-indigo-600 focus:ring-indigo-500">
-                                <span x-text="table.label"></span>
-                                <span class="text-slate-500" x-text="'via ' + table.join_pairs.map(pair => pair.base_field).join(', ')"></span>
+                                <span x-text="table.path_label || table.label"></span>
+                                <span class="text-slate-500" x-text="'via ' + table.join_pairs.map(pair => pair.base_field + ' = ' + pair.related_field).join(', ') + (table.reverse ? ' (reverse)' : '')"></span>
                             </label>
                         </template>
                     </div>
@@ -190,7 +199,7 @@
                                         <button type="button" @click="moveUp(index)" :disabled="index === 0" class="hover:text-white disabled:opacity-20">▲</button>
                                         <button type="button" @click="moveDown(index)" :disabled="index === selectedColumns.length - 1" class="hover:text-white disabled:opacity-20">▼</button>
                                     </div>
-                                    <div class="w-40 truncate text-xs font-mono text-indigo-300" x-text="col.table_name + '.' + col.field_name"></div>
+                                    <div class="w-40 truncate text-xs font-mono text-indigo-300" :title="col.table_name + '.' + col.field_name" x-text="col.table_name + '.' + col.field_name"></div>
                                     <div class="flex-1">
                                         <input type="text" x-model="col.label" placeholder="Display Alias" class="w-full bg-slate-900 border border-slate-800 rounded-lg px-2.5 py-1.5 text-xs text-white focus:outline-none focus:border-indigo-500">
                                     </div>
@@ -293,6 +302,34 @@
                     </label>
                     <p x-show="chart.type && (chart.categoryIndex === null || chart.valueIndex === null || chart.categoryIndex === chart.valueIndex)"
                        class="text-xs text-amber-400">Choose two different report fields for the chart.</p>
+                    <button type="button" x-show="chart.type" @click="previewChart()"
+                            :disabled="previewLoading || metadataLoading || !!metadataError"
+                            aria-describedby="preview-availability"
+                            class="rounded-lg bg-indigo-600 px-4 py-2 text-xs font-semibold text-white disabled:opacity-60">
+                        Preview chart
+                    </button>
+                    <p id="preview-availability" x-show="chart.type && (previewLoading || metadataLoading || metadataError)"
+                       x-cloak role="status" class="text-xs text-amber-400"
+                       x-text="previewLoading ? 'A chart preview is already loading.' : (metadataLoading ? 'Waiting for report metadata to load.' : 'Chart preview is unavailable: ' + metadataError)"></p>
+                    <dialog x-ref="previewDialog" @close="closePreview()" aria-labelledby="preview-title"
+                            class="w-11/12 max-w-3xl rounded-xl border border-slate-700 bg-slate-900 p-6 text-slate-100 backdrop:bg-black/70">
+                        <div class="flex items-center justify-between gap-4">
+                            <h3 id="preview-title" class="text-lg font-bold">Chart preview</h3>
+                            <button type="button" @click="$refs.previewDialog.close()" aria-label="Close preview" class="text-xl">×</button>
+                        </div>
+                        <p class="mt-2 text-xs text-amber-300">Limited, unordered sample of up to 500 report result rows or groups. It may not represent the full report; totals and categories are not exact full-report results. Large queries may be refused.</p>
+                        <p class="mt-2 text-xs text-slate-400">This preview is not saved or delivered. Recommendations are deterministic; no AI or row data is sent to an AI service.</p>
+                        <p x-show="previewLoading" class="mt-4" role="status">Loading preview…</p>
+                        <p x-show="previewError" x-text="previewError" class="mt-4 text-red-400" role="alert"></p>
+                        <div x-show="previewImage && !previewLoading">
+                            <p class="mt-3 text-xs" x-text="`Preview uses ${previewRows} result rows or groups.`"></p>
+                            <img :src="previewImage || null" alt="Sample chart preview" class="mt-2 w-full bg-white">
+                            <h4 class="mt-4 font-semibold">Recommendations</h4>
+                            <ul class="mt-2 list-disc space-y-1 pl-5 text-sm">
+                                <template x-for="(tip, index) in previewTips" :key="index"><li x-text="tip"></li></template>
+                            </ul>
+                        </div>
+                    </dialog>
                 </section>
 
                 <section x-show="supportsAiSummary" class="rounded-xl border border-slate-800 bg-slate-900/50 p-4">
@@ -381,8 +418,7 @@
                     Cancel
                 </a>
                 <button type="submit" 
-                        :disabled="hasInvalidColumns"
-                        :opacity="hasInvalidColumns ? '0.5' : '1'"
+                        :disabled="metadataLoading || metadataError || hasInvalidColumns || hasInvalidRelationships"
                         class="px-5 py-2.5 bg-indigo-600 hover:bg-indigo-500 text-white text-sm font-medium rounded-xl shadow-lg shadow-indigo-600/20 transition-all">
                     Save Report
                 </button>

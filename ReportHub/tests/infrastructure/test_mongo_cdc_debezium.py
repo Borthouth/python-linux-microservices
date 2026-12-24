@@ -124,6 +124,7 @@ class MongoCdcDebeziumTests(unittest.TestCase):
                 cwd=ROOT, env=environment, capture_output=True, text=True, timeout=600,
             )
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn("EXPIRED_PUBLICATION_CHECKPOINT_PASSED", result.stdout)
             self.assertIn("MONGO_CDC_DEBEZIUM_PROBE_PASSED", result.stdout)
             print(result.stdout, end="")
         finally:

@@ -2,7 +2,8 @@ from datetime import timedelta
 from unittest.mock import patch
 
 from django.contrib.auth import get_user_model
-from django.test import TestCase, override_settings
+from django.template.loader import render_to_string
+from django.test import SimpleTestCase, TestCase, override_settings
 from django.urls import reverse
 from django.utils import timezone
 
@@ -20,6 +21,36 @@ from control_plane.models import (
     SyncStatus,
 )
 from reports.models import ReportDefinition, ReportExecution, ReportUserRecipient
+
+
+class SourceHealthDisplayTests(SimpleTestCase):
+    def test_connector_details_are_in_dialog_without_hiding_overall_health(self):
+        rendered = render_to_string("control_plane/components/source_health.html", {
+            "control_permissions": {"view_cdc"},
+            "source_name": "Test source",
+            "cdc": {
+                "state": "unhealthy",
+                "connectors": [
+                    {"name": "connector-one", "state": "FAILED"},
+                    {"name": "connector-two", "state": "RUNNING"},
+                ],
+            },
+        })
+        self.assertIn("CDC connectors: Unhealthy", rendered)
+        self.assertIn('<dialog aria-label="Connector details for Test source"', rendered)
+        self.assertIn("Connector details (2)", rendered)
+        self.assertIn("connector-one", rendered)
+        self.assertIn("FAILED", rendered)
+        self.assertIn("connector-two", rendered)
+        self.assertIn("RUNNING", rendered)
+
+    def test_empty_connector_list_has_no_details_control(self):
+        rendered = render_to_string("control_plane/components/source_health.html", {
+            "control_permissions": {"view_cdc"},
+            "cdc": {"state": "unknown", "connectors": []},
+        })
+        self.assertIn("CDC connectors: Unknown or stale", rendered)
+        self.assertNotIn("<dialog", rendered)
 
 
 @override_settings(CACHES={"default": {"BACKEND": "django.core.cache.backends.locmem.LocMemCache"}})

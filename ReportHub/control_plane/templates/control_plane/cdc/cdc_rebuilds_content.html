@@ -5,6 +5,36 @@
         <p class="text-slate-400 text-xs mt-1">Select a connection to view its CDC tables and rebuild history.</p>
         {% elif view_level == "tables" %}
         <p class="text-slate-400 text-xs mt-1">Connection: {{ source.name }}. Status is the latest recorded rebuild state, not proof that a worker is running.</p>
+        {% if can_rebaseline_source %}
+        <a href="{% url 'control_plane:cdc_rebuild_source_rebaseline' source.pk %}" class="inline-flex mt-3 px-3 py-1.5 rounded-lg border border-amber-500/30 bg-amber-500/10 text-amber-200 hover:bg-amber-500/20 text-xs font-medium">Start source-wide rebaseline</a>
+        {% elif rebaseline_block_reason %}
+        <p class="mt-3 text-amber-300 text-xs">{{ rebaseline_block_reason }}</p>
+        {% endif %}
+        {% if latest_rebaseline %}
+        <div class="mt-4 rounded-lg border border-slate-700 bg-slate-950/60 px-4 py-3 text-xs">
+            <div class="flex flex-wrap items-center gap-2">
+                <span class="text-slate-400">Latest source-wide rebaseline:</span>
+                <span class="font-semibold text-slate-200">{{ latest_rebaseline.get_status_display }}</span>
+                <span class="text-slate-500">{{ latest_rebaseline.updated_at|date:"M j, Y H:i:s" }}</span>
+            </div>
+            {% if latest_rebaseline.status == "RUNNING" or latest_rebaseline.status == "QUEUED" %}
+            <p class="mt-2 text-sky-300">Progress: table {{ latest_rebaseline.next_table_index }} of {{ latest_rebaseline.table_ids|length }}. Status is recorded state, not proof that a worker is running.</p>
+            <p class="mt-2 text-slate-400">Run {{ latest_rebaseline.pk }}; last coordinator record update: {{ latest_rebaseline.updated_at|date:"Y-m-d H:i:s T" }} (not a heartbeat).</p>
+            {% if latest_rebaseline.task_id %}
+            <p class="mt-1 text-slate-400">Recorded coordinator task ID: <span class="font-mono break-all">{{ latest_rebaseline.task_id }}</span>. This does not prove that the task was delivered or is running.</p>
+            {% else %}
+            <p class="mt-1 text-amber-300">No coordinator task ID is recorded; this is not proof that work has stopped.</p>
+            {% endif %}
+            <p class="mt-1 text-amber-300">A run may be waiting or its continuation may be lost. Do not retry or clear markers based on age or missing task evidence; investigate worker and broker state.</p>
+            {% endif %}
+            {% if latest_rebaseline.last_error %}
+            <p class="mt-2 whitespace-pre-wrap text-amber-300">Required attention: {{ latest_rebaseline.last_error }}</p>
+            {% endif %}
+            {% if latest_rebaseline.status == "BLOCKED" %}
+            <p class="mt-2 text-slate-400">Automatic retry is not available while this run is blocked. A safe recovery procedure is not yet available; do not clear the run or its operation markers.</p>
+            {% endif %}
+        </div>
+        {% endif %}
         {% else %}
         <p class="text-slate-400 text-xs mt-1">Rebuild history for {{ source_table.source.name }} — {{ source_table.schema_name }}.{{ source_table.table_name }}.</p>
         {% endif %}
@@ -107,6 +137,9 @@
                         {% elif rebuild.status == "CUTOVER_PENDING" or rebuild.status == "FAILED" %}
                         <span class="text-amber-300">Review rebuild state.</span>
                         {% else %}<span class="text-slate-500">None</span>{% endif %}
+                        {% if rebuild.snapshot_batch_inflight or rebuild.cutover_command_inflight %}
+                        <p class="mt-1 text-amber-300">An operation has an unresolved outcome. Do not clear its marker or retry based on an absent query.</p>
+                        {% endif %}
                     </td>
                     <td class="py-3.5 px-4">
                         <details class="text-xs text-slate-300">
@@ -116,15 +149,25 @@
                                 <div><dt class="inline text-slate-500">Connector:</dt> <dd class="inline font-mono break-all">{{ rebuild.connector_name }}</dd></div>
                                 <div><dt class="inline text-slate-500">Topic prefix:</dt> <dd class="inline font-mono break-all">{{ rebuild.topic_prefix }}</dd></div>
                                 <div><dt class="inline text-slate-500">Staging table:</dt> <dd class="inline font-mono break-all">{{ rebuild.staging_table }}</dd></div>
+                                {% if rebuild.snapshot_batch_inflight %}
+                                <div><dt class="inline text-slate-500">Unresolved snapshot batch:</dt> <dd class="inline font-mono break-all">{{ rebuild.snapshot_batch_id|default:"Unknown" }}</dd></div>
+                                {% if rebuild.snapshot_batch_id %}
+                                <div><dt class="inline text-slate-500">Snapshot INSERT query ID for workers with tracing:</dt> <dd class="inline font-mono break-all">cdc_rebuild_batch_{{ rebuild.snapshot_batch_id }}</dd></div>
+                                <p class="text-slate-400">This ID covers the snapshot INSERT only; setup and connector work may also be unresolved.</p>
+                                {% endif %}
+                                {% endif %}
+                                {% if rebuild.cutover_command_inflight %}
+                                <div><dt class="inline text-slate-500">Unresolved cutover query ID:</dt> <dd class="inline font-mono break-all">{{ rebuild.cutover_command_id|default:"Unknown" }}</dd></div>
+                                {% endif %}
                             </dl>
                         </details>
-                        {% if rebuild.status == "CUTOVER_PENDING" and can_resume %}
+                        {% if rebuild.status == "CUTOVER_PENDING" and can_resume and not rebuild.snapshot_batch_inflight and not rebuild.cutover_command_inflight %}
                         <form method="post" action="{% url 'control_plane:cdc_rebuild_resume' rebuild.pk %}" class="mt-2">
                             {% csrf_token %}
                             <input type="hidden" name="return_to" value="history">
                             <button type="submit" class="px-3 py-1.5 rounded-lg border border-sky-500/30 bg-sky-500/10 text-sky-300 hover:bg-sky-500/20 text-xs font-medium">Resume cutover</button>
                         </form>
-                        {% elif rebuild.status == "CUTOVER_PENDING" %}
+                        {% elif rebuild.status == "CUTOVER_PENDING" and not can_resume and not rebuild.snapshot_batch_inflight and not rebuild.cutover_command_inflight %}
                         <span class="block text-slate-500 text-xs mt-2">Ask a source administrator to resume.</span>
                         {% endif %}
                     </td>

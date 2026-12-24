@@ -34,7 +34,7 @@
         {% for health in source_health %}
         <div class="border-t border-slate-800 py-3 text-sm text-white">
             {{ health.source.name }}
-            {% include 'control_plane/components/source_health.html' with cdc=health.cdc batch=health.batch %}
+            {% include 'control_plane/components/source_health.html' with cdc=health.cdc batch=health.batch source_name=health.source.name %}
             {% if health.batch %}<div class="mt-1 text-xs text-slate-400">Last recorded source sync: {{ health.source.get_last_sync_status_display }}{% if health.source.last_synced %} ({{ health.source.last_synced|date:"M j, Y H:i:s T" }}){% endif %}</div>{% endif %}
         </div>
         {% endfor %}

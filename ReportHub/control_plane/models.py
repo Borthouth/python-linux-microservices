@@ -266,6 +266,15 @@ class CdcConnectorHealthSnapshot(models.Model):
     sources = models.JSONField(default=dict)
 
 
+class CdcTopicHistory(models.Model):
+    topic_name = models.CharField(max_length=249, unique=True)
+    generation_key = models.CharField(max_length=255)
+    cluster_id = models.CharField(max_length=255)
+    topic_id = models.CharField(max_length=64)
+    partition_ids = models.JSONField(default=list)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+
 class BatchSourceHealth(models.Model):
     source = models.OneToOneField(
         SourceProfile, on_delete=models.CASCADE, related_name="batch_health"
@@ -536,6 +545,12 @@ class CdcTableRebuild(models.Model):
     staging_uuid = models.CharField(max_length=64, blank=True, default="")
     active_uuid_before = models.CharField(max_length=64, blank=True, default="")
     active_table_checked = models.BooleanField(default=False)
+    snapshot_batch_inflight = models.BooleanField(default=False)
+    snapshot_batch_id = models.CharField(max_length=64, blank=True, default="")
+    snapshot_batch_started_at = models.DateTimeField(null=True, blank=True)
+    cutover_command_inflight = models.BooleanField(default=False)
+    cutover_command_id = models.CharField(max_length=64, blank=True, default="")
+    cutover_command_started_at = models.DateTimeField(null=True, blank=True)
     last_error = models.TextField(blank=True, default="")
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
@@ -548,6 +563,47 @@ class CdcTableRebuild(models.Model):
                     status__in=["SNAPSHOTTING", "CUTOVER_PENDING"]
                 ),
                 name="uniq_active_cdc_table_rebuild",
+            ),
+        ]
+
+
+class CdcSourceRebaseline(models.Model):
+    class Status(models.TextChoices):
+        QUEUED = "QUEUED", "Queued"
+        RUNNING = "RUNNING", "Running"
+        BLOCKED = "BLOCKED", "Blocked"
+        FAILED = "FAILED", "Failed"
+        SUCCEEDED = "SUCCEEDED", "Succeeded"
+
+    source = models.ForeignKey(
+        SourceProfile,
+        on_delete=models.CASCADE,
+        related_name="cdc_source_rebaselines",
+    )
+    status = models.CharField(max_length=16, choices=Status.choices)
+    table_ids = models.JSONField(default=list, blank=True)
+    next_table_index = models.PositiveIntegerField(default=0)
+    current_rebuild = models.ForeignKey(
+        CdcTableRebuild,
+        on_delete=models.SET_NULL,
+        related_name="source_rebaselines",
+        null=True,
+        blank=True,
+    )
+    task_id = models.CharField(max_length=255, blank=True, default="")
+    legacy_ingestion_drained = models.BooleanField(default=False)
+    last_error = models.TextField(blank=True, default="")
+    started_at = models.DateTimeField(null=True, blank=True)
+    completed_at = models.DateTimeField(null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                fields=["source"],
+                condition=Q(status__in=["QUEUED", "RUNNING", "BLOCKED"]),
+                name="uniq_active_cdc_source_rebaseline",
             ),
         ]
 

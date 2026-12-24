@@ -1,5 +1,8 @@
 import logging
+from uuid import uuid4
 
+from celery import current_app
+from django.conf import settings
 from django.contrib import messages
 from django.contrib.auth.decorators import login_required
 from django.core.paginator import Paginator
@@ -7,12 +10,15 @@ from django.db import transaction
 from django.db.models import OuterRef, Q, Subquery
 from django.shortcuts import get_object_or_404, redirect, render
 from django.urls import reverse
+from django.utils import timezone
 from django.views.decorators.http import require_http_methods, require_POST
 
 from control_plane.breadcrumbs import get_breadcrumbs_for_request
 from control_plane.access import authorized_source_ids, has_profile_permission, profile_permission_required
 from control_plane.models import (
+    CdcSourceExternalOperation,
     CdcTableRebuild,
+    CdcSourceRebaseline,
     CdcToBatchTransition,
     DbChoice,
     IngestionMode,
@@ -20,6 +26,7 @@ from control_plane.models import (
     SourceProfile,
     SourceTable,
 )
+from etl import cdc_rebaseline_gate
 from etl.tasks import (
     create_cdc_table_rebuild_record,
     rebuild_cdc_table_task,
@@ -83,6 +90,111 @@ def _manageable_source_tables(user):
     )
 
 
+def _manageable_sources(user):
+    sources = SourceProfile.objects.all()
+    if not has_profile_permission(user, "run_cdc_rebuild"):
+        return sources.none()
+    return sources.filter(pk__in=authorized_source_ids(user, role=Role.ADMIN))
+
+
+def _source_rebaseline_block_reason(source):
+    if source.ingestion_mode != IngestionMode.CDC:
+        return "A source-wide CDC rebaseline requires a source in CDC mode."
+    if not source.is_active:
+        return "The source must be active before it can be rebaselined."
+    if source.db_type == DbChoice.MONGODB:
+        return "Source-wide CDC rebaseline is not supported for MongoDB."
+
+    managed_tables = SourceTable.objects.filter(source_id=source.pk, cdc_managed=True)
+    eligible_tables = managed_tables.exclude(primary_key_fields=[])
+    if not eligible_tables.exists():
+        return (
+            "The source has no CDC-managed relational tables with discovered primary keys. "
+            "Keyless tables remain on the batch path."
+        )
+    try:
+        cdc_rebaseline_gate.require_deployment_fence()
+    except cdc_rebaseline_gate.CdcSourceRebaselineDeploymentFenceUnavailable as error:
+        return str(error)
+    if not getattr(settings, "CDC_EXTERNAL_OPERATION_TRACKING", False):
+        return (
+            "Enable CDC external-operation tracking before starting a source-wide rebaseline."
+        )
+    if CdcSourceExternalOperation.objects.filter(source_id=source.pk).exists():
+        return "CDC external work is active or has an uncertain outcome for this source."
+    if CdcTableRebuild.objects.filter(
+        source_table__source_id=source.pk,
+        status__in=ACTIVE_REBUILD_STATUSES,
+    ).exists():
+        return "A CDC table rebuild is already in progress or pending cutover for this source."
+    if CdcToBatchTransition.objects.filter(
+        source_id=source.pk,
+        status__in=ACTIVE_TRANSITION_STATUSES,
+    ).exists():
+        return "A CDC-to-batch transition is active for this source."
+    if CdcSourceRebaseline.objects.filter(
+        source_id=source.pk,
+        status__in=(
+            CdcSourceRebaseline.Status.QUEUED,
+            CdcSourceRebaseline.Status.RUNNING,
+            CdcSourceRebaseline.Status.BLOCKED,
+        ),
+    ).exists():
+        return "A source-wide CDC rebaseline is already queued or active for this source."
+    return ""
+
+
+def _queue_source_rebaseline(run_pk, source_pk, task_id, request):
+    try:
+        cdc_rebaseline_gate.require_deployment_fence()
+    except cdc_rebaseline_gate.CdcSourceRebaselineDeploymentFenceUnavailable as error:
+        CdcSourceRebaseline.objects.filter(
+            pk=run_pk,
+            source_id=source_pk,
+            status=CdcSourceRebaseline.Status.QUEUED,
+            task_id=task_id,
+        ).update(
+            status=CdcSourceRebaseline.Status.BLOCKED,
+            last_error=str(error),
+            completed_at=timezone.now(),
+            updated_at=timezone.now(),
+        )
+        messages.error(request, str(error))
+        return
+    try:
+        current_app.send_task(
+            "etl.tasks.rebaseline_cdc_source_task",
+            args=[run_pk],
+            task_id=task_id,
+            queue="queue_cdc",
+        )
+    except Exception:
+        logger.exception(
+            "Could not queue source-wide CDC rebaseline %s for source %s.",
+            run_pk,
+            source_pk,
+        )
+        CdcSourceRebaseline.objects.filter(
+            pk=run_pk,
+            status=CdcSourceRebaseline.Status.QUEUED,
+            task_id=task_id,
+        ).update(
+            status=CdcSourceRebaseline.Status.BLOCKED,
+            last_error=(
+                "The source-wide CDC rebaseline task's delivery is uncertain; "
+                "review worker and broker state before recovery."
+            ),
+            completed_at=timezone.now(),
+            updated_at=timezone.now(),
+        )
+        messages.error(
+            request,
+            "Source-wide CDC rebaseline task delivery is uncertain. Check the run status and worker logs.",
+        )
+    else:
+        messages.success(request, "Source-wide CDC rebaseline queued.")
+
+
 def _startable_source_tables(user, query):
     tables = _manageable_source_tables(user).filter(
         source__ingestion_mode=IngestionMode.CDC,
@@ -130,6 +242,15 @@ def _rebuild_start_block_reason(table):
         status__in=ACTIVE_TRANSITION_STATUSES,
     ).exists():
         return "A CDC-to-batch transition is active for this source."
+    if CdcSourceRebaseline.objects.filter(
+        source_id=source.pk,
+        status__in=[
+            CdcSourceRebaseline.Status.QUEUED,
+            CdcSourceRebaseline.Status.RUNNING,
+            CdcSourceRebaseline.Status.BLOCKED,
+        ],
+    ).exists():
+        return "A source-wide CDC rebaseline is active for this source."
     return ""
 
 
@@ -194,11 +315,25 @@ def cdc_rebuild_source_tables_view(request, source_pk):
     for table in page_tables:
         table.latest_rebuild = latest_by_id.get(table.latest_rebuild_id)
         table.can_start_rebuild = table.pk in startable_ids
+    can_manage_rebaseline_source = (
+        has_profile_permission(request.user, "run_cdc_rebuild")
+        and source.pk in authorized_source_ids(request.user, role=Role.ADMIN)
+    )
+    rebaseline_block_reason = (
+        _source_rebaseline_block_reason(source) if can_manage_rebaseline_source else ""
+    )
+    can_rebaseline_source = can_manage_rebaseline_source and not rebaseline_block_reason
+    latest_rebaseline = CdcSourceRebaseline.objects.filter(source=source).order_by(
+        "-created_at", "-pk",
+    ).first()
     return render(request, "control_plane/cdc_rebuilds.html", {
         "view_level": "tables",
         "source": source,
         "page_obj": page_obj,
         "search_query": query,
+        "can_rebaseline_source": can_rebaseline_source,
+        "rebaseline_block_reason": rebaseline_block_reason,
+        "latest_rebaseline": latest_rebaseline,
     })
 
 
@@ -320,6 +455,63 @@ def cdc_rebuild_start_view(request, source_table_pk):
 
 @login_required
 @profile_permission_required("run_cdc_rebuild")
+@require_http_methods(["GET", "POST"])
+def cdc_rebuild_source_rebaseline_view(request, source_pk):
+    source = get_object_or_404(_manageable_sources(request.user), pk=source_pk)
+    tables_url = reverse("control_plane:cdc_rebuild_source_tables", args=[source.pk])
+
+    if request.method == "GET":
+        block_reason = _source_rebaseline_block_reason(source)
+        if block_reason:
+            messages.error(request, block_reason)
+            return redirect(tables_url)
+        return render(
+            request,
+            "control_plane/cdc_source_rebaseline_confirm.html",
+            {"source": source, "cancel_url": tables_url},
+        )
+
+    if request.POST.get("confirm") != "yes":
+        messages.error(request, "Confirm the source-wide CDC rebaseline before submitting it.")
+        return redirect(tables_url)
+    if request.POST.get("workers_drained") != "yes":
+        messages.error(
+            request,
+            "Confirm the CDC worker-drain and maintenance-window prerequisites before submitting.",
+        )
+        return redirect(tables_url)
+
+    with transaction.atomic():
+        source = get_object_or_404(
+            _manageable_sources(request.user).select_for_update(),
+            pk=source_pk,
+        )
+        block_reason = _source_rebaseline_block_reason(source)
+        if not block_reason:
+            task_id = str(uuid4())
+            table_ids = list(
+                SourceTable.objects.filter(source=source, cdc_managed=True)
+                .exclude(primary_key_fields=[])
+                .order_by("pk")
+                .values_list("pk", flat=True)
+            )
+            run = CdcSourceRebaseline.objects.create(
+                source=source,
+                status=CdcSourceRebaseline.Status.QUEUED,
+                table_ids=table_ids,
+                task_id=task_id,
+            )
+            transaction.on_commit(
+                lambda: _queue_source_rebaseline(run.pk, source.pk, task_id, request)
+            )
+
+    if block_reason:
+        messages.error(request, block_reason)
+    return redirect(tables_url)
+
+
+@login_required
+@profile_permission_required("run_cdc_rebuild")
 @require_POST
 def cdc_rebuild_resume_view(request, rebuild_pk):
     rebuild = get_object_or_404(_visible_rebuilds(request.user), pk=rebuild_pk)
@@ -331,6 +523,13 @@ def cdc_rebuild_resume_view(request, rebuild_pk):
         messages.error(
             request,
             "Only CDC rebuilds pending cutover can be resumed from this page.",
+        )
+        return redirect(_return_url(request, rebuild.source_table))
+    if rebuild.snapshot_batch_inflight or rebuild.cutover_command_inflight:
+        messages.error(
+            request,
+            "This rebuild has an unresolved snapshot batch or cutover command. "
+            "Investigate the operation before attempting recovery.",
         )
         return redirect(_return_url(request, rebuild.source_table))
 

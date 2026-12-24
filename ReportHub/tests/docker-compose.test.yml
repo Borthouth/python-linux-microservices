@@ -32,6 +32,25 @@ services:
       - ./init-db/mysql/1_schema.sql:/docker-entrypoint-initdb.d/01-schema.sql:ro
       - ./init-db/mysql/2_data.sql:/docker-entrypoint-initdb.d/02-data.sql:ro
 
+  bacs-mysql-test:
+    image: mysql:8.4.11
+    container_name: reporthub-bacs-mysql-test
+    profiles: ["bacs"]
+    environment:
+      MYSQL_ROOT_PASSWORD_FILE: /run/secrets/bacs-mysql-root-password
+    command: ["--event-scheduler=OFF", "--local-infile=0"]
+    networks:
+      - shared_network
+    volumes:
+      - bacs_mysql_data:/var/lib/mysql
+      - type: bind
+        source: ${BACS_TEST_DIR:-${HOME}/.local/share/reporthub/bacs-imports}/mysql-root-password
+        target: /run/secrets/bacs-mysql-root-password
+        read_only: true
+        bind:
+          create_host_path: false
+    restart: unless-stopped
+
   mssql-test:
     image: mcr.microsoft.com/mssql/server:2022-latest
     container_name: reporthub-mssql-test
@@ -143,6 +162,9 @@ networks:
 volumes:
   pg_test_data:
   mysql_test_data:
+  bacs_mysql_data:
+    name: reporthub_bacs_mysql_data
+    external: true
   mssql_test_data:
   mongo_test_data:
   mongo_cdc_test_data:

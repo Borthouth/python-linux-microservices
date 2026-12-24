@@ -1,6 +1,6 @@
 # CDC and CDC-to-batch continuation handoff
 
-Last updated: 2026-12-22
+Last updated: 2026-12-24
 
 ## Goal and current status
 
@@ -103,12 +103,24 @@ checks apply to the experimental MongoDB consumer too. A grouped PostgreSQL
 test-database run completed 79 tests with one opt-in Redis test skipped. The
 isolated Debezium/Kafka probe also passed, including relational active-consumer
 checks for missing, expired committed and expired initial offsets and a rebuild
-retention gap against a real broker. The expired publication-checkpoint case
-has unit coverage but was not separately exercised against a real broker.
+retention gap against a real broker.
 These checks do not fence retention racing consumption, topic recreation,
 restarted snapshots, old workers or delayed writes; MongoDB CDC and cutover
 remain disabled. The CDC workers were stopped at the user's request; they
 will load the changes when restarted.
+
+December 23: the disposable Debezium/Kafka probe expired a real snapshot
+publication checkpoint while both consumer-group offsets remained within
+retention. The relational and MongoDB rebuild consumer branches rejected it
+before creating a staging table, inserting rows or committing either offset.
+The relational branch used the disposable MongoDB snapshot topic with the
+relational decoder selected, not a relational connector. This verifies a
+point-in-time guard, not retention racing consumption or safe cutover.
+An additional isolated PostgreSQL/Debezium probe used a real relational
+snapshot and a later source event. It also rejected an expired publication
+checkpoint while both group offsets remained in retention, without creating
+the staging table, changing its ClickHouse sentinel, or committing offsets.
+Neither probe establishes safety against retention racing consumption.
 
 December 14 partition-ordering investigation: relational CDC uses the Kafka
 partition-local offset plus one as the ClickHouse row version. The installed
@@ -125,14 +137,256 @@ does not establish their history or include all rebuild-generation topics.
 Do not change existing topic partition counts,
 recreate topics in place, or assume a broker-default change repairs them.
 
-Next: design a durable generation/partition-history guard and coordinated
-recovery that covers existing and new topics, partition changes racing active
-consumption, topic recreation and old workers. A current partition count alone
-cannot establish historical stability; forcing one partition on an existing
-topic cannot repair prior versions. Validate a candidate with disposable
-Kafka, real consumers and ClickHouse before claiming the issue is fixed. After
-a stop, verify source-log retention and connector catch-up before relying on
-warehouse freshness.
+December 23 topic-history progress: added a durable `CdcTopicHistory` model and
+migration `0066`, recording Kafka cluster ID, topic UUID, exact partition IDs
+and connector generation for topics created by ReportHub. Connector setup
+creates absent topics using broker defaults before registering them; an existing
+topic with no recorded history is rejected rather than adopted. Active and
+rebuild consumers disable client-side topic auto-creation and validate recorded
+history before warehouse writes and offset commits. `kafka-python` now requires
+3.0.13 for topic UUID metadata. A disposable Kafka probe verified registration,
+stable validation, partition-change rejection and same-name recreation
+rejection. A separate disposable Connect probe started successfully and
+created its internal topics with broker auto-creation disabled. The focused
+82-test CDC run passed, migration consistency passed, and `git diff --check`
+was clean.
+
+December 24 integration probe: with disposable Kafka and ClickHouse, a stable
+event was consumed, inserted and committed. After the topic gained a partition,
+both active and rebuild consumers rejected the changed history without changing
+the warehouse/staging rows or committing offsets. The opt-in
+[probe test](./tests/infrastructure/test_cdc_topic_history_probe.py) produced
+events directly to Kafka; it did not exercise Debezium. It verifies drift
+already visible at validation time, not a concurrent change racing a write.
+
+December 24 cutover-failure guard: migration `0067` adds a durable in-flight
+marker and ClickHouse query ID before a rebuild's table `EXCHANGE` or `RENAME`.
+The table metadata, success state and marker clear now commit together; a lost
+command response leaves the marker set and blocks automatic retries. Focused
+tests cover a lost response and metadata-publication failure. This is a
+fail-closed stop, not recovery: the system cannot yet prove an uncertain
+ClickHouse command terminated or safely clear the marker. A stale rebuild
+worker also cannot publish success when another worker has an in-flight marker,
+or when the active UUID matches staging without a command owned by that task;
+the focused 17-test rebuild class covers these guards.
+
+Rebuild batch consumption inserts into staging outside the source ingestion
+lock. Migration `0068` adds a durable snapshot-batch marker that blocks another
+batch or cutover while a batch has an unresolved outcome. This is a
+fail-closed stop, not proof that delayed requests or stale workers have ended;
+serial coordinator dispatch alone does not provide that fence.
+
+Staging setup hardening: a rebuild now claims that marker and refreshes the
+rebuild record before reading or writing active-table metadata, creating or
+altering staging, configuring the connector, or consuming the snapshot. A
+worker that finds the rebuild already succeeded stops before those operations.
+An exception during setup leaves the marker in place, even if the operation was
+only a read; this deliberately sacrifices automatic retry when the outcome is
+uncertain. Mocked tests reproduced a stale worker overwriting a successful
+worker's recorded UUID before the change, and verify that lost staging or
+connector responses retain the marker. The grouped 38-test rebuild,
+rebaseline-coordinator and deployment-gate run passed against a uniquely named
+disposable test database, as did migration consistency and whitespace checks.
+These tests do not exercise actual simultaneous workers or external services.
+The marker is not a fence against older code, direct clients or delayed
+requests, and no safe procedure to clear it has been established.
+
+Further snapshot ownership hardening conditionally writes checkpoints only for
+the current batch ID and expected status. A revoked worker cannot restore or
+overwrite checkpoints, clear a failed batch marker, or mark a newer batch
+owner failed. Failure recording now locks the rebuild and verifies both batch
+and cutover-command ownership before changing status or error. A combined
+80-test CDC safety batch was reported passing. Snapshot INSERTs also have
+query IDs derived from their batch IDs, unresolved snapshot/cutover IDs are
+visible in the Control Plane, and resume cannot be queued with active
+markers. INSERT tracing does not cover setup or connector requests, prove
+termination, or establish recovery. The latest combined tracing/Control Plane
+batch ran 84 tests: 83 passed, including the new marker visibility and resume
+tests; the pre-existing
+`control_plane.tests.CdcRebuildMonitorTests.test_viewer_can_monitor_but_cannot_resume`
+failed because the viewer sees the CDC failure-history navbar link.
+
+December 24 source-wide rebaseline progress: the experimental coordinator was
+implemented to queue keyed relational tables sequentially, pause ordinary
+legacy CDC ingestion while queued/running/blocked, wait for existing external
+operations, stop on child failure, and poll unresolved cutover markers without
+advancing. Execution is now explicitly gated as described below. The Control
+Plane now exposes the latest run status, progress or recorded error beside the
+table list. Focused view/task tests cover the confirmation gate, worker-drain
+acknowledgement, queue failure, blocked external work, sequential advancement,
+child failure and unresolved cutover polling. `38` recent rebaseline/rebuild
+focused tests and the `makemigrations --check` check passed. This work is not
+deployed and is not a rollout approval.
+
+Failure handling follow-up: a failed child now leaves the source run blocked
+even without an external-operation marker, because earlier tables may already
+have been published. An exception while dispatching the initial coordinator or
+a child is treated as uncertain delivery: it cannot establish that the broker
+rejected the message. The child record is not rewritten on dispatch failure.
+Blocked runs continue to prevent normal CDC admission and cannot be replaced
+through the UI; there is no verified resume or abandonment procedure. Focused
+tests simulate lost dispatch responses and a child already holding an in-flight
+cutover marker. These are mocks, not broker/worker recovery evidence.
+A focused group of 51 rebuild, rebaseline and external-admission tests passed
+against a uniquely named disposable PostgreSQL test database; migration
+consistency and `git diff --check` passed.
+
+Continuation visibility follow-up: in-process interruption simulations at
+both continuation-reservation and child-dispatch boundaries left the run
+`RUNNING` with a new task ID despite no successful mocked dispatch; the latter
+also left a reserved child. The source table page now shows the recorded task
+ID and last coordinator-record update for queued/running runs, and explicitly
+warns that neither is a heartbeat or proof of delivery. A missing ID is also
+shown as uncertain. Viewing the page neither changes the run nor dispatches
+work. Twenty-five focused view/task tests passed against a uniquely named test
+database; migration consistency and `git diff --check` passed. These are
+mocked interruptions, not a real worker or broker crash.
+
+Deployment gate: source-wide rebaseline is unconditionally unavailable in the
+current code, including when external-operation tracking is enabled. The UI
+rejects start, matching queued/running coordinator tasks become blocked, and
+matching child tasks are rejected before tracked or untracked external work.
+Rebuild external-operation admission also rejects an active rebaseline even
+when its child is identified. An independent table rebuild without a rebaseline
+ID is rejected while a source run is queued, running or blocked, including
+when tracking is disabled. A stale child or coordinator does not block a newer
+run. Existing coordinator-behavior tests mock the gate; separate tests exercise
+it without mocking. This gate has no setting to enable it. The grouped gate,
+rebaseline, rebuild and external-admission regression passed 62 tests on a
+uniquely named disposable PostgreSQL test database; migration consistency and
+`git diff --check` passed.
+
+The gate is a code-level stop for the updated paths, not a deployment fence:
+old workers, previously admitted or delayed work, direct clients and broker
+administrators can bypass it. It cannot cancel an in-flight request or prove
+termination, and it has not been rolled out to running services. Unblocking
+requires an independently designed and verified deployment fence, uncertain
+request/continuation recovery, and a reviewed rollout, not a configuration
+change. No existing records or external resources were cleared.
+
+Additional application boundaries now reject a rebaseline-tagged external
+operation even when tracking is disabled or its run is missing. The
+post-commit initial-dispatch callback also checks the gate, blocking its
+matching queued run without publishing; a stale callback cannot change the
+current task. These are defense-in-depth checks in new code, not a fence for
+old processes. The CDC-mode fallback/full-refresh helper also now pauses for
+queued, running and blocked rebaselines when tracking is disabled, and reports
+the tracked skip reason correctly. A separate 14-test gate/refresh/concurrency
+batch was reported passing for that change. A separate grouped run of 37
+fence, coordinator and view tests passed against a uniquely named disposable
+test database; migration consistency and whitespace checks passed.
+
+An opt-in disposable ClickHouse identity probe now exercises synthetic writer
+accounts and an isolated pre-forward proxy. On the local ClickHouse image
+`26.10.3.7`, revoking the old identity's table INSERT privilege rejected a
+request held by the proxy before ClickHouse admission and a subsequent request
+using an existing HTTP session; the new identity could still insert. An
+authenticated slow INSERT visible in `system.processes` was also rejected after
+revocation, but the probe did not establish that its write had begun before
+revocation.
+
+The same probe found the decisive limitation: a streaming INSERT had already
+made one row visible when the privilege was revoked, and went on to complete
+successfully with all 12 rows. In a separate streaming INSERT, synchronous
+`KILL QUERY` stopped the query but left one already-visible row behind.
+
+The expanded probe created separate synthetic live, old-stage and new-stage
+tables with distinct UUIDs and table-scoped INSERT grants. While the old
+stage contained a partial streaming write and another old-stage INSERT was
+held before ClickHouse admission, the new identity wrote its own stage.
+After releasing the old INSERT and completing the stream, the old stage held
+all 12 streaming rows plus the delayed row; the new stage's two rows, the
+live row and all three table UUIDs were unchanged. The old identity was denied
+INSERT on the new and live tables. This isolates those specific writes only
+when names and permissions are scoped as in the probe; it does not exercise
+or alter actual control-plane markers, rebuilds, connectors or offsets.
+
+The separate delayed-DDL test held an old privileged `EXCHANGE TABLES` before
+ClickHouse admission. After release it swapped the old stage with live despite
+the distinct new stage. Stage isolation therefore does not fence cutover.
+Rebuild generation names currently belong to rebuild records, not individual
+retries. Independent new-rebuild admission checks active statuses and does
+not itself exclude a failed older rebuild with an unresolved marker; with
+tracking disabled this needs a fail-closed cross-generation guard as well as a
+proven DDL barrier and marker-preserving recovery design. Do not start a
+replacement or clear a marker on the strength of the probe.
+
+The latest five in-container probe tests and their Compose wrapper passed.
+Their uniquely named internal-only stack was removed; no probe containers,
+networks or volumes remain. These experiments establish neither a general
+ClickHouse fencing procedure nor safe partial-write recovery. They did not
+exercise ReportHub workers, connectors, delayed RENAME, Kafka or PostgreSQL.
+Reproduce with
+`REPORTHUB_CDC_WRITER_FENCE_PROBE=1 python3 -m unittest tests.infrastructure.test_cdc_writer_fencing_probe -v`.
+
+Before any proposed rollout or gate removal, the deployment owner must:
+
+1. Inventory every old web, beat, CDC, hot, backfill, maintenance and other
+   worker, queued producer, direct client and host with access to the control
+   database, ClickHouse, Kafka or Connect. Establish a controlled producer and
+   scheduler freeze; inspecting empty queues or Celery task lists alone is not
+   proof that work cannot arrive later.
+2. Provide distinct runtime identities and server-enforced network/permission
+   controls that actually prevent old processes and direct clients from using
+   each relevant service or writing control metadata. Remove shared fallback
+   credentials and handle existing sessions; the current Compose `.env` and
+   migration startup configuration do not establish this isolation.
+3. Establish, for each service, an enforceable barrier against already
+   accepted or delayed writes and requests, including Connect changes, Kafka
+   administration and ClickHouse insert/DDL/exchange. Revoking credentials,
+   stopping workers, an absent active query or a timeout is not by itself
+   proof of termination. Define how unresolved operations remain blocked and
+   how a safe reconciliation can be proven without clearing markers by age.
+4. Validate the complete upgrade and rollback sequence with disposable real
+   workers and services, including delayed requests, stale queued tasks,
+   producer races, worker loss, restarted sessions and lost continuations.
+   Obtain explicit operational approval before changing real services.
+
+These are unresolved requirements, not an approved or validated procedure.
+The unconditional rebaseline gate stays closed.
+
+The source-wide pause is still insufficient as an external-write fence:
+coordinator and table tasks use a Redis ingestion lock, but delayed or stale
+workers can remain in flight and direct/old external writers are not fenced.
+An unresolved child cutover marker or external-operation record blocks a
+replacement run and requires manual reconciliation. A blocked run is not
+automatically resumable, and no test proves stale-worker termination,
+concurrent staging writes, Redis loss, Kafka/ClickHouse recovery or
+cross-table/report continuity. A process can also die after recording a
+continuation task ID but before publishing it, leaving a run apparently running
+without a continuation. A stale record, absent task, or broker/worker
+inspection cannot prove that a delayed task or external request will not run;
+there is no safe automatic lost-continuation detection, watchdog, retry or
+blocked-run recovery. Do not dispatch a live rebaseline or imply that it is
+safe.
+
+This is not deployed: migrations `0066` through `0069` have not been applied to
+the shared database, and running services/workers were not restarted. Existing
+CDC topics have no trustworthy history baseline and will fail closed after
+rollout until they are moved through a safe new-generation recovery; do not
+record their current state as historical truth. The main broker's
+auto-creation setting is still enabled. The registry detects changes observed
+at validation time, but does not fence a topic change racing a ClickHouse
+write, stale workers running old code, or direct broker administrators. The
+probe does not test Debezium.
+
+Selected next step: validate and complete fencing and blocked-run recovery for
+the implemented sequential coordinator. Preserve keyless batch behavior and
+old Kafka topics and warehouse data; never adopt their current identities. See
+[the rebuild view](./control_plane/views/cdc_rebuilds.py) and
+[the rebuild task](./etl/tasks.py).
+
+The user approved implementing this direction for the test/development
+environment. Implementation approval is distinct from executing the rollout:
+migration `0066` has not been applied, services have not been restarted for
+this work, and no rebaseline tasks have been dispatched. The coordinator must
+pause ordinary consumption of legacy topics while rebaselining. Before live
+execution, review the implementation and verify the worker/broker fencing and
+failure-recovery procedure.
+Before rollout, inspect active/reserved/scheduled tasks, validate recovery with
+disposable Kafka, real consumers and ClickHouse, and verify source-log retention
+and connector catch-up after any stop. Do not claim partition-history safety
+complete until these remaining fences and recovery are proven.
 
 An incremental consumer guard now rejects a mix of committed and missing
 offsets within the same topic when no rebuild initialization checkpoint is

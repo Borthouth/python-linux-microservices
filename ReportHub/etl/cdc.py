@@ -16,18 +16,22 @@ from datetime import (
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode
 from urllib.request import Request, urlopen
+from uuid import UUID
 
 from bson import BSON, ObjectId, json_util
 from bson.errors import InvalidBSON, InvalidId
 from django.conf import settings
+from django.db import transaction
 from pymongo import MongoClient
 from pymongo.errors import OperationFailure, PyMongoError
 from pymongo.uri_parser import parse_uri
 from django.utils import timezone
 from kafka import KafkaConsumer, TopicPartition
+from kafka.admin import KafkaAdminClient, NewTopic
 
 from control_plane.models import (
     CdcTableRebuild,
+    CdcTopicHistory,
     DbChoice,
     SourceField,
     SourceProfile,
@@ -615,6 +619,207 @@ def _connector_configs_match(existing, desired):
     )
 
 
+def _topic_history_snapshot(admin, topic_names):
+    cluster_id = admin.describe_cluster().get("cluster_id")
+    if not isinstance(cluster_id, str) or not cluster_id.strip():
+        raise RuntimeError("Kafka cluster identity is unavailable; CDC must remain paused.")
+    wanted = set(topic_names)
+    metadata = {
+        item.get("name"): item
+        for item in admin.describe_topics()
+        if isinstance(item, dict) and item.get("name") in wanted
+    }
+    return cluster_id, metadata
+
+
+def _parse_topic_history_snapshot(cluster_id, topic_name, metadata):
+    if not isinstance(metadata, dict) or metadata.get("error_code") != 0:
+        raise RuntimeError(
+            f"Kafka metadata for CDC topic {topic_name} is unavailable; "
+            "CDC must remain paused."
+        )
+    topic_id = metadata.get("topic_id")
+    try:
+        parsed_topic_id = UUID(str(topic_id))
+    except (AttributeError, TypeError, ValueError):
+        parsed_topic_id = None
+    if parsed_topic_id is None or parsed_topic_id.int == 0:
+        raise RuntimeError(
+            f"Kafka topic identity for {topic_name} is unavailable; CDC must remain paused."
+        )
+    partitions = metadata.get("partitions")
+    if not isinstance(partitions, list):
+        raise RuntimeError(
+            f"Kafka partition metadata for {topic_name} is invalid; CDC must remain paused."
+        )
+    partition_ids = sorted(
+        partition.get("partition_index")
+        for partition in partitions
+        if isinstance(partition, dict)
+        and type(partition.get("partition_index")) is int
+        and partition.get("error_code") == 0
+    )
+    if (
+        len(partition_ids) != len(partitions)
+        or not partition_ids
+        or partition_ids != list(range(len(partition_ids)))
+    ):
+        raise RuntimeError(
+            f"Kafka partition metadata for {topic_name} is incomplete or invalid; "
+            "CDC must remain paused."
+        )
+    return {
+        "cluster_id": cluster_id,
+        "topic_id": str(parsed_topic_id),
+        "partition_ids": partition_ids,
+    }
+
+
+def _assert_topic_history_matches(
+    history, generation_key, cluster_id, topic_name, metadata
+):
+    observed = _parse_topic_history_snapshot(cluster_id, topic_name, metadata)
+    if (
+        history.generation_key != generation_key
+        or history.cluster_id != observed["cluster_id"]
+        or history.topic_id != observed["topic_id"]
+        or history.partition_ids != observed["partition_ids"]
+    ):
+        raise RuntimeError(
+            f"CDC topic history changed for {topic_name}; do not resize or recreate "
+            "the topic. Pause CDC and rebuild from a new generation."
+        )
+
+
+def _cdc_topic_names(profile, tables, topic_prefix, notification_topic=None):
+    topic_names = [
+        _topic_name(profile, table, topic_prefix)
+        for table in tables
+    ]
+    if notification_topic:
+        topic_names.append(notification_topic)
+    return list(dict.fromkeys(topic_names))
+
+
+def register_cdc_topic_history(
+    profile, tables, connector_name, topic_prefix, notification_topic=None
+):
+    if profile.db_type == DbChoice.MONGODB:
+        return
+    topic_names = _cdc_topic_names(
+        profile, tables, topic_prefix, notification_topic,
+    )
+    if not topic_names:
+        return
+    bootstrap_servers = [
+        server.strip()
+        for server in settings.KAFKA_BOOTSTRAP_SERVERS.split(",")
+        if server.strip()
+    ]
+    if not bootstrap_servers:
+        raise RuntimeError("Kafka bootstrap servers are not configured; CDC must remain paused.")
+    admin = KafkaAdminClient(
+        bootstrap_servers=bootstrap_servers,
+        client_id="reporthub-cdc-topic-history",
+    )
+    try:
+        cluster_id, metadata_by_name = _topic_history_snapshot(admin, topic_names)
+        histories = {
+            history.topic_name: history
+            for history in CdcTopicHistory.objects.filter(topic_name__in=topic_names)
+        }
+        new_topics = []
+        for topic_name in topic_names:
+            history = histories.get(topic_name)
+            metadata = metadata_by_name.get(topic_name)
+            if history is not None:
+                if metadata is None:
+                    raise RuntimeError(
+                        f"Recorded CDC topic {topic_name} is missing; refusing to recreate it."
+                    )
+                _assert_topic_history_matches(
+                    history, connector_name, cluster_id, topic_name, metadata,
+                )
+            elif metadata is not None:
+                raise RuntimeError(
+                    f"CDC topic {topic_name} already exists without recorded history. "
+                    "Do not adopt its current partition count; rebuild on a new generation."
+                )
+            else:
+                new_topics.append(topic_name)
+        if not new_topics:
+            return
+
+        admin.create_topics(
+            [
+                NewTopic(topic, num_partitions=-1, replication_factor=-1)
+                for topic in new_topics
+            ],
+            wait_for_metadata=True,
+        )
+        created_metadata = {
+            item.get("name"): item
+            for item in admin.describe_topics(topics=new_topics)
+            if isinstance(item, dict) and item.get("name") in new_topics
+        }
+        new_histories = []
+        for topic_name in new_topics:
+            observed = _parse_topic_history_snapshot(
+                cluster_id, topic_name, created_metadata.get(topic_name),
+            )
+            new_histories.append(CdcTopicHistory(
+                topic_name=topic_name,
+                generation_key=connector_name,
+                cluster_id=observed["cluster_id"],
+                topic_id=observed["topic_id"],
+                partition_ids=observed["partition_ids"],
+            ))
+        with transaction.atomic():
+            CdcTopicHistory.objects.bulk_create(new_histories)
+    finally:
+        admin.close()
+
+
+def validate_cdc_topic_history(topic_names, generation_key):
+    topic_names = list(dict.fromkeys(topic_names))
+    if not topic_names:
+        return
+    bootstrap_servers = [
+        server.strip()
+        for server in settings.KAFKA_BOOTSTRAP_SERVERS.split(",")
+        if server.strip()
+    ]
+    if not bootstrap_servers:
+        raise RuntimeError("Kafka bootstrap servers are not configured; CDC must remain paused.")
+    admin = KafkaAdminClient(
+        bootstrap_servers=bootstrap_servers,
+        client_id="reporthub-cdc-topic-history-check",
+    )
+    try:
+        cluster_id, metadata_by_name = _topic_history_snapshot(admin, topic_names)
+        histories = {
+            history.topic_name: history
+            for history in CdcTopicHistory.objects.filter(topic_name__in=topic_names)
+        }
+        for topic_name in topic_names:
+            history = histories.get(topic_name)
+            metadata = metadata_by_name.get(topic_name)
+            if history is None:
+                raise RuntimeError(
+                    f"CDC topic {topic_name} has no recorded partition history; "
+                    "refusing to consume it."
+                )
+            if metadata is None:
+                raise RuntimeError(
+                    f"Recorded CDC topic {topic_name} is missing; refusing to recreate it."
+                )
+            _assert_topic_history_matches(
+                history, generation_key, cluster_id, topic_name, metadata,
+            )
+    finally:
+        admin.close()
+
+
 def _ensure_connector_config(
     profile,
     tables,
@@ -622,6 +827,9 @@ def _ensure_connector_config(
     topic_prefix,
     notification_topic=None,
 ):
+    register_cdc_topic_history(
+        profile, tables, name, topic_prefix, notification_topic,
+    )
     config = build_debezium_connector_config(
         profile,
         tables,
@@ -1143,12 +1351,36 @@ def _mongodb_snapshot_offset_committed(recovery):
     return seconds > 0
 
 
+def _save_rebuild_batch_checkpoint(recovery, fields, batch_id, expected_status):
+    if batch_id is None:
+        recovery.save(update_fields=[*fields, "updated_at"])
+        return
+    updated_at = timezone.now()
+    updated = CdcTableRebuild.objects.filter(
+        pk=recovery.pk,
+        status=expected_status,
+        snapshot_batch_inflight=True,
+        snapshot_batch_id=batch_id,
+    ).update(
+        **{field: getattr(recovery, field) for field in fields},
+        updated_at=updated_at,
+    )
+    if updated != 1:
+        raise RuntimeError(
+            f"CDC rebuild {recovery.pk} snapshot batch no longer owns its checkpoint."
+        )
+    recovery.updated_at = updated_at
+
+
 def consume_cdc_table_rebuild_batch(
         recovery,
         profile,
         table,
         ch_client,
         batch_size,
+        *,
+        validate_topic_history=False,
+        snapshot_batch_id=None,
 ):
         topic = _topic_name(profile, table, recovery.topic_prefix)
         target_offsets = recovery.snapshot_end_offsets or {}
@@ -1161,6 +1393,7 @@ def consume_cdc_table_rebuild_batch(
             group_id=recovery.consumer_group,
             enable_auto_commit=False,
             auto_offset_reset="earliest",
+            allow_auto_create_topics=False,
             key_deserializer=lambda value: (
                 json.loads(value.decode("utf-8")) if value is not None else None
             ),
@@ -1187,6 +1420,11 @@ def consume_cdc_table_rebuild_batch(
                 mongodb=profile.db_type == DbChoice.MONGODB,
             )
             _validate_cdc_consumer_offsets(consumer, topic_partition_numbers)
+            if validate_topic_history:
+                validate_cdc_topic_history(
+                    [topic, recovery.notification_topic],
+                    recovery.connector_name,
+                )
             if recovery.status == recovery.Status.CUTOVER_PENDING:
                 _validate_cdc_rebuild_checkpoint(
                     consumer, topic, topic_partition_numbers[topic], target_offsets,
@@ -1312,7 +1550,10 @@ def consume_cdc_table_rebuild_batch(
                                 )
                             if not snapshot_start:
                                 recovery.snapshot_start_offset = snapshot_start = start
-                                recovery.save(update_fields=["snapshot_start_offset", "updated_at"])
+                                _save_rebuild_batch_checkpoint(
+                                    recovery, ["snapshot_start_offset"],
+                                    snapshot_batch_id, recovery.status,
+                                )
                         if (
                             profile.db_type == DbChoice.MONGODB
                             and event.get("aggregate_type") == "Initial Snapshot"
@@ -1346,6 +1587,15 @@ def consume_cdc_table_rebuild_batch(
                                 snapshot_completed = True
 
             if inserts:
+                if validate_topic_history:
+                    validate_cdc_topic_history(
+                        [topic, recovery.notification_topic],
+                        recovery.connector_name,
+                    )
+                insert_settings = (
+                    {"settings": {"query_id": f"cdc_rebuild_batch_{snapshot_batch_id}"}}
+                    if snapshot_batch_id is not None else {}
+                )
                 ch_client.insert(
                     physical_name,
                     [
@@ -1357,6 +1607,7 @@ def consume_cdc_table_rebuild_batch(
                         CDC_VERSION_COLUMN,
                         CDC_DELETED_COLUMN,
                     ],
+                    **insert_settings,
                 )
 
             if profile.db_type == DbChoice.MONGODB:
@@ -1368,7 +1619,9 @@ def consume_cdc_table_rebuild_batch(
                     recovery.snapshot_completed = completion_observed
                     updated_fields.append("snapshot_completed")
                 if updated_fields:
-                    recovery.save(update_fields=[*updated_fields, "updated_at"])
+                    _save_rebuild_batch_checkpoint(
+                        recovery, updated_fields, snapshot_batch_id, recovery.status,
+                    )
                 snapshot_completed = (
                     completion_observed and snapshot_last_offset is not None
                     and (
@@ -1403,12 +1656,12 @@ def consume_cdc_table_rebuild_batch(
                     str(partition.partition): offset
                     for partition, offset in end_offsets.items()
                 }
+                previous_status = recovery.status
                 recovery.status = recovery.Status.CUTOVER_PENDING
-                recovery.save(update_fields=[
-                    "snapshot_end_offsets",
-                    "status",
-                    "updated_at",
-                ])
+                _save_rebuild_batch_checkpoint(
+                    recovery, ["snapshot_end_offsets", "status"],
+                    snapshot_batch_id, previous_status,
+                )
 
             if not target_offsets and recovery.snapshot_end_offsets:
                 target_offsets = recovery.snapshot_end_offsets
@@ -1444,6 +1697,11 @@ def consume_cdc_table_rebuild_batch(
                     if position < end_offset:
                         notifications_drained = False
             if records:
+                if validate_topic_history:
+                    validate_cdc_topic_history(
+                        [topic, recovery.notification_topic],
+                        recovery.connector_name,
+                    )
                 consumer.commit()
 
             if recovery.status != recovery.Status.CUTOVER_PENDING:
@@ -1597,7 +1855,9 @@ def _record_from_message(message, table, field_names, normalize_identifiers=Fals
     return row
 
 
-def consume_source_cdc_batch(profile, ch_client, batch_size=None):
+def consume_source_cdc_batch(
+    profile, ch_client, batch_size=None, *, validate_topic_history=False
+):
     tables = [
         table for table in profile.tables.all()
         if table.primary_key_fields
@@ -1620,6 +1880,8 @@ def consume_source_cdc_batch(profile, ch_client, batch_size=None):
         main_tables,
         batch_size,
         _connector_name(profile),
+        validate_topic_history=validate_topic_history,
+        generation_key=_connector_name(profile),
     )
     for table in generation_tables:
         connector_name, topic_prefix = _table_cdc_generation(table)
@@ -1640,6 +1902,8 @@ def consume_source_cdc_batch(profile, ch_client, batch_size=None):
             batch_size,
             f"{connector_name}-active",
             initial_offsets=recovery.snapshot_end_offsets,
+            validate_topic_history=validate_topic_history,
+            generation_key=connector_name,
         )
     return processed
 
@@ -1651,6 +1915,9 @@ def _consume_source_cdc_group(
     batch_size,
     group_id,
     initial_offsets=None,
+    *,
+    validate_topic_history=False,
+    generation_key="",
 ):
     if not tables:
         return 0
@@ -1667,6 +1934,7 @@ def _consume_source_cdc_group(
         group_id=group_id,
         enable_auto_commit=False,
         auto_offset_reset="earliest",
+        allow_auto_create_topics=False,
         key_deserializer=lambda value: (
             json.loads(value.decode("utf-8")) if value is not None else None
         ),
@@ -1699,6 +1967,12 @@ def _consume_source_cdc_group(
             consumer, topic_tables, mongodb=profile.db_type == DbChoice.MONGODB,
         )
         _validate_cdc_consumer_offsets(consumer, topic_partitions, initial_offsets)
+        if validate_topic_history:
+            if not generation_key:
+                raise RuntimeError(
+                    "CDC topic generation is missing; the Kafka offset was not committed."
+                )
+            validate_cdc_topic_history(topic_tables, generation_key)
         if initial_offsets is not None:
             seek_to_checkpoint = False
             for partition in consumer.assignment():
@@ -1721,6 +1995,8 @@ def _consume_source_cdc_group(
                     consumer, topic_tables, mongodb=profile.db_type == DbChoice.MONGODB,
                 )
                 _validate_cdc_consumer_offsets(consumer, topic_partitions, initial_offsets)
+                if validate_topic_history:
+                    validate_cdc_topic_history(topic_tables, generation_key)
         physical_tables = {
             table.pk: _create_cdc_table(
                 ch_client, profile, table, sorted(field_names_by_table[table.pk]),
@@ -1763,6 +2039,8 @@ def _consume_source_cdc_group(
             inserts_by_table.setdefault(table.pk, (table, []))[1].append(row)
 
         for table, rows in inserts_by_table.values():
+            if validate_topic_history:
+                validate_cdc_topic_history(topic_tables, generation_key)
             physical_name, field_names = physical_tables[table.pk]
             ch_client.insert(
                 physical_name,
@@ -1777,6 +2055,8 @@ def _consume_source_cdc_group(
             table.last_synced_at = timezone.now()
             table.save(update_fields=["last_synced_at"])
         if messages:
+            if validate_topic_history:
+                validate_cdc_topic_history(topic_tables, generation_key)
             consumer.commit()
         return len(messages)
     finally:

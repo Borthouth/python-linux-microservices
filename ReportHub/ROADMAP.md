@@ -18,8 +18,74 @@ Track the development phases, architectural milestones, and codebase optimizatio
 
 The unchecked items below are proposals, not implemented capabilities. Existing CDC and AI features have the limitations described in [README.md](./README.md).
 
-## Current checkpoint (2026-12-14)
+## Current checkpoint (2026-12-24)
 
+- Rebuild setup now claims its snapshot-batch marker before touching staging,
+  connector configuration or active-table metadata. Mocked stale-worker and
+  lost-response tests passed in a 38-test group; an uncertain setup remains
+  blocked. This does not fence old workers or prove external-request recovery.
+- Source-wide CDC rebaseline now has an unconditional code-level deployment
+  gate in its UI, coordinator, child task, and tracked rebuild admission.
+  Independent table rebuild tasks are also rejected while a source run is
+  active, even without tracking. This has not been deployed and does not fence
+  old workers or already-admitted requests. Existing coordinator tests bypass
+  the gate only with mocks; real fencing and recovery remain blockers.
+- A disposable ClickHouse probe found that a streaming INSERT continued after
+  revocation (one row already visible, 12 after completion); killing another
+  insert left a partial row. The gate remains closed: credential revocation or
+  cancellation alone cannot prove write termination or safe recovery. See the
+  [CDC handoff](./CDC_TO_BATCH_HANDOFF.md) for the probe's scope.
+- Rebaseline queued/running pages show the recorded coordinator task ID and
+  record-update time for investigation, with explicit uncertainty warnings.
+  Mocked interruption tests reproduce reserved continuations without dispatch;
+  25 focused view/task tests pass. Neither timestamps nor missing tasks prove
+  termination, and automatic lost-continuation recovery remains unavailable.
+- December 24: source-wide rebaseline state is now visible beside the CDC
+  table list, including queued/running progress and terminal errors. Terminal
+  blocked runs prevent a replacement run. Child failures and uncertain broker
+  dispatch outcomes now block the run rather than releasing ingestion, and
+  uncertain child dispatch no longer overwrites the child state. Focused view and task regressions cover
+  duplicate-start rejection, worker-drain acknowledgement, queue failure,
+  sequential table advancement, child failure, unresolved cutover polling and
+  tracking-disabled admission. This is implementation progress only: no
+  migration, restart or live rebaseline occurred.
+- December 24: an opt-in disposable Kafka/ClickHouse probe consumed a stable
+  event and verified its warehouse row and committed offset. After increasing
+  the topic partition count, active and rebuild consumers rejected the
+  recorded-history mismatch before changing warehouse/staging rows or committing
+  offsets. It produced events directly to Kafka, not Debezium, and does not
+  cover topic changes racing validation; see the [CDC handoff](./CDC_TO_BATCH_HANDOFF.md).
+- December 24: CDC rebuild cutover now records a durable ClickHouse query ID
+  and in-flight marker before `EXCHANGE`/`RENAME`; metadata and success state
+  publish atomically with clearing the marker. Lost responses block automatic
+  retries. Stale workers also cannot publish success while a different
+  command's marker is pending or when the active UUID matches staging without
+  a command owned by that worker. Seventeen focused rebuild tests pass.
+  Unresolved commands still require manual investigation, and delayed rebuild
+  staging inserts require durable operation fencing and recovery, so source-wide
+  rollout remains blocked. Migrations `0067`–`0069` are unapplied.
+- December 23: relational CDC now has a durable topic-identity/partition
+  registry for new topics, and the active/rebuild consumers validate it before
+  writes and commits. Disposable Kafka probes rejected partition changes and
+  same-name topic recreation; Kafka Connect also started with broker
+  auto-creation disabled. A focused 82-test run and migration consistency check
+  passed. This is not deployed: migration `0066` is unapplied, existing topics
+  have no trustworthy baseline, and the main broker setting remains enabled.
+  Legacy-topic recovery, races with ClickHouse writes, stale workers and
+  administrator changes remain unresolved. The authorized next direction is a
+  sequential source-wide rebaseline coordinator, preserving old resources.
+  The coordinator is implemented but rollout is blocked until delayed staging
+  writes are fenced; the coordinator must stop on unresolved cutover
+  markers. No migration, service restart or live rebaseline has been performed. See the
+  [CDC handoff](./CDC_TO_BATCH_HANDOFF.md).
+- December 23: an isolated Kafka/Debezium probe verified that relational and
+  MongoDB rebuild consumer branches reject an expired publication checkpoint
+  even when both group offsets remain within retention, without creating a
+  staging table, inserting rows or committing offsets. The relational branch
+  used a MongoDB snapshot topic rather than a relational connector; this does
+  not prove safety against retention races or enable cutover. A separate
+  isolated PostgreSQL/Debezium probe subsequently verified the same rejection
+  on a real relational snapshot and post-snapshot event.
 - December 22: CDC-to-batch pending cutover now rejects staged rows that differ
   from the active warehouse, including equal-count value changes, duplicates
   and missing rows. An isolated PostgreSQL CDC stream reproduced and rejected a
@@ -746,6 +812,7 @@ ReportHub is outside the initial scope.
 
 ## Phase 10: Codebase Audit, Cleanup & Optimization (Active Phase 🎯)
 - [ ] **Codebase simplification:** Identify and remove verified unused code, obsolete paths and unnecessary duplication. Simplify complex flows and clarify naming where useful, preserving behavior and public interfaces; validate affected functionality with focused tests and update related documentation.
+- [ ] **Organize application tests:** Move app-level tests into dedicated packages such as `etl/tests/` and `control_plane/tests/`, splitting large test modules by feature. Resolve existing `tests.py`/`tests/` naming conflicts and update imports, test labels, CI commands and documentation; verify test discovery and affected suites. Keep repository-wide integration and infrastructure tests separate.
 - [ ] **Dependency & Configuration Pruning:**
   - [x] Consolidate duplicate package declarations in `requirements.txt` (`celery`, `pymysql`, `psycopg2-binary`); verified all declared package names are unique.
   - [x] Remove the unused standalone FastAPI health stub, empty Alembic/AsyncPG scaffold and unregistered legacy MySQL schema task, together with their exclusive dependencies. Django, Celery and the active schema-introspection workflow remain.
@@ -780,7 +847,10 @@ ReportHub is outside the initial scope.
   - [x] Generate validated direct `LEFT JOIN` queries against ClickHouse analytical tables using stored `SourceRelationship` foreign keys.
   - [x] Implement Tabular Detail and Grouped Summary queries with `COUNT`, `SUM`, `AVG`, `MIN`, and `MAX`.
   - [ ] Implement report filters and configurable ordering, including applying requested ordering from AI drafts.
-  - [ ] Extend report joins to multi-hop relationship paths and configurable join types.
+  - [x] Support same-source two-hop foreign-key paths in the report builder,
+    retaining direct joins and grouped aggregates. Second hops follow outgoing
+    foreign keys; second-hop self-joins and cycles are not supported.
+  - [ ] Evaluate deeper relationship paths and configurable join types.
   - [ ] **Cross-source linking references:** Design named business-key metadata mapping authorized source/table/field combinations, including composite keys, compatible types, normalization, null handling, duplicate keys, and join cardinality.
   - [ ] Build a searchable linking-reference management page with dependent source, table, and field selectors; validate mappings, permissions, and audit changes.
   - [ ] Extend the report builder with an optional linked-report flow and HTMX-driven key, related-table, and column selection. Reuse existing foreign-key joins where appropriate; validate configuration server-side.
@@ -788,6 +858,7 @@ ReportHub is outside the initial scope.
 - [ ] **Exports, Charts & Share Control:**
   - [x] Generate CSV, JSON, Excel, and PDF report artifacts; store completed artifacts in MinIO and support authenticated admin downloads.
   - [x] Support configurable bar, line, and pie charts in PDF and Excel exports.
+  - [x] Offer an access-controlled, bounded chart preview with deterministic aggregation guidance; sampled results are not full-report totals.
   - [x] Improve PDF readability with adaptive page layout, wrapped cells, and repeating headers.
   - [x] Add an optional AI report-design draft workflow using validated schema metadata and natural-language requests.
   - [x] Add optional aggregate-only AI summaries to PDF, Excel, and JSON exports.
