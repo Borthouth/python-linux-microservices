@@ -43,6 +43,10 @@ from .query_builder import build_clickhouse_report_query
 logger = logging.getLogger(__name__)
 
 
+class PreviewHasSavedFilters(Exception):
+    pass
+
+
 @login_required
 @profile_permission_required("manage_reports")
 @require_POST
@@ -83,8 +87,8 @@ def chart_preview(request):
         table_id = int(payload.get("table_id"))
         if not (0 < source_id < 2**63 and 0 < table_id < 2**63):
             raise ValueError("Select a valid source and base table.")
-    except (ValueError, TypeError, json.JSONDecodeError, UnicodeDecodeError) as exc:
-        return JsonResponse({"error": str(exc) if isinstance(exc, ValueError) and not isinstance(exc, json.JSONDecodeError) else "Invalid preview configuration."}, status=400)
+    except (ValueError, TypeError, json.JSONDecodeError, UnicodeDecodeError):
+        return JsonResponse({"error": "Invalid preview configuration. Check the selected fields and chart settings."}, status=400)
 
     account = getattr(request.user, "control_plane_account", None)
     if (
@@ -100,7 +104,7 @@ def chart_preview(request):
         if report_id:
             existing = ReportDefinition.objects.get(pk=report_id)
             if existing.filter_config:
-                raise ValueError("Preview is unavailable for reports with saved filters.")
+                raise PreviewHasSavedFilters
         return ReportDefinition(
             source=table.source, base_table=table, config=config, join_config=relationships,
         )
@@ -114,8 +118,10 @@ def chart_preview(request):
         result = render_preview(config, headers, rows)
     except (SourceTable.DoesNotExist, ReportDefinition.DoesNotExist, ValidationError):
         return JsonResponse({"error": "The selected source, table, or report is unavailable."}, status=400)
-    except ValueError as exc:
-        return JsonResponse({"error": str(exc)}, status=400)
+    except PreviewHasSavedFilters:
+        return JsonResponse({"error": "Preview is unavailable for reports with saved filters."}, status=400)
+    except ValueError:
+        return JsonResponse({"error": "Preview cannot be generated with the selected report configuration or chart data."}, status=400)
     except (ClickHouseError, DatabaseError, OSError, RuntimeError):
         logger.exception("Chart preview query or coordination failed")
         return JsonResponse(

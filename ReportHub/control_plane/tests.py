@@ -2432,7 +2432,7 @@ class CdcRebuildMonitorTests(TestCase):
             'border-indigo-500 text-white">\n                            <span>CDC</span>',
         )
         self.assertContains(response, f'href="{self.sources_url}"')
-        self.assertNotContains(response, reverse("control_plane:cdc_failure_history"))
+        self.assertContains(response, reverse("control_plane:cdc_failure_history"))
         self.assertNotContains(response, reverse("control_plane:cdc_cleanup_list"))
         self.assertNotContains(response, "Resume cutover")
 

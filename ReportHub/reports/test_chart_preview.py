@@ -127,6 +127,29 @@ class ChartPreviewTests(SimpleTestCase):
         self.assertNotIn("private details", response.content.decode())
 
     @patch("control_plane.access.has_profile_permission", return_value=True)
+    @patch("reports.views.build_chart_data", side_effect=ValueError("private validation details"))
+    def test_validation_error_does_not_expose_exception(self, chart, permission):
+        response = chart_preview(self.request())
+        self.assertEqual(response.status_code, 400)
+        self.assertNotIn("private validation details", response.content.decode())
+
+    @patch("control_plane.access.has_profile_permission", return_value=True)
+    @patch("reports.views.profile_source_grants")
+    @patch("reports.views.SourceTable.objects.select_related")
+    @patch("reports.views.build_clickhouse_report_query")
+    @patch("reports.views.preview_source_guard")
+    @patch("reports.views.preview_rows", side_effect=ValueError("private query details"))
+    def test_preview_value_error_does_not_expose_exception(
+        self, rows, guard, validate, tables, grants, permission
+    ):
+        grants.return_value.filter.return_value.exists.return_value = True
+        tables.return_value.get.return_value = self.table
+        guard.return_value = nullcontext()
+        response = chart_preview(self.request())
+        self.assertEqual(response.status_code, 400)
+        self.assertNotIn("private query details", response.content.decode())
+
+    @patch("control_plane.access.has_profile_permission", return_value=True)
     @patch("reports.views.preview_source_guard")
     def test_invalid_chart_and_filters_fail_before_query(self, guard, permission):
         config = configuration()

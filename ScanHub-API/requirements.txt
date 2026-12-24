@@ -5,4 +5,6 @@ uvloop==0.23.0
 pydantic==2.14.1
 pyClamd==0.4.0
 python-multipart==0.0.32
+# TODO: Upgrade or replace when fixes are available for CVE-2026-120506,
+# CVE-2026-111186, CVE-2026-111182, and CVE-2026-111189 (unpatched as of 2026-12-24).
 orjson==3.13.0
